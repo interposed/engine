@@ -12,7 +12,7 @@ import (
 )
 
 // TestCompileResolvesExecToInode pins A1: an exec path rule becomes an
-// inode-keyed trust entry, so the kernel matches on identity, not the path.
+// inode-keyed allow entry, so the kernel matches on identity, not the path.
 func TestCompileResolvesExecToInode(t *testing.T) {
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "tool")
@@ -33,14 +33,14 @@ func TestCompileResolvesExecToInode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// the allowed tool must be present as TrustExec under its real inode.
+	// the allowed tool must be present as AllowExec under its real inode.
 	var st = statFileID(t, bin)
-	if me.TrustByID[st]&TrustExec == 0 {
-		t.Errorf("tool not trusted-exec by inode; entries=%v", me.TrustByID)
+	if me.Verdicts[st]&AllowExec == 0 {
+		t.Errorf("tool not allowed-exec by inode; entries=%v", me.Verdicts)
 	}
 	// the banned file must be denied by inode.
 	bst := statFileID(t, banned)
-	if me.TrustByID[bst]&Denied == 0 {
+	if me.Verdicts[bst]&Denied == 0 {
 		t.Errorf("banned not denied by inode")
 	}
 }
@@ -92,8 +92,8 @@ func TestCompileInlineInode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if me.TrustByID[enforcer.FileID{Dev: 7, Ino: 99}]&TrustExec == 0 {
-		t.Errorf("inline inode not trusted")
+	if me.Verdicts[enforcer.FileID{Dev: 7, Ino: 99}]&AllowExec == 0 {
+		t.Errorf("inline inode not allowed")
 	}
 }
 

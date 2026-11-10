@@ -1,7 +1,7 @@
 //go:build unix
 
 // Package compile turns a policy.Policy into the concrete entries the kernel
-// backend programs into its BPF maps: inode-keyed exec/deny trust, and the
+// backend programs into its BPF maps: inode-keyed exec/deny verdict, and the
 // structured egress rules the loader resolves. It is the bridge between the
 // portable policy model and the maps in bpf/common.bpf.h.
 //
@@ -23,15 +23,15 @@ import (
 
 // Verdict bits mirror enum id_verdict in bpf/common.bpf.h.
 const (
-	TrustExec uint32 = 1 << 0
-	TrustOpen uint32 = 1 << 1
+	AllowExec uint32 = 1 << 0
+	AllowOpen uint32 = 1 << 1
 	Denied    uint32 = 1 << 2
 )
 
 // MapEntries is the compiled, loadable form of a policy.
 type MapEntries struct {
-	// TrustByID is the trust_by_id map: inode identity -> verdict bitmask.
-	TrustByID map[enforcer.FileID]uint32
+	// Verdicts is the verdict_by_id map: inode identity -> verdict bitmask.
+	Verdicts map[enforcer.FileID]uint32
 	// EgressRules are the host/CIDR/port rules for the loader to resolve and
 	// program (DNS for hosts, an LPM trie for CIDRs). Order is preserved;
 	// denies are first so the loader can keep deny-before-allow.
@@ -64,13 +64,13 @@ func StatResolver(path string) (enforcer.FileID, error) {
 	}
 	// st.Dev from stat(2) is in new_encode_dev form; the BPF programs key on the
 	// raw kernel dev_t read from inode->i_sb->s_dev (MKDEV form). Convert, or the
-	// inode trust/deny keys never match. See kernelDev.
+	// inode allow/deny keys never match. See kernelDev.
 	return enforcer.FileID{Dev: kernelDev(uint64(st.Dev)), Ino: uint64(st.Ino)}, nil
 }
 
 // Compile resolves a policy into map entries using resolve (StatResolver when
-// nil). Exec rules with a path are resolved to an inode trust entry; exec rules
-// that already carry an inode are used directly. Allow -> TrustExec; Deny on a
+// nil). Exec rules with a path are resolved to an inode allow entry; exec rules
+// that already carry an inode are used directly. Allow -> AllowExec; Deny on a
 // path is recorded as Denied of that inode (deny-by-identity); Quarantine is
 // left to the runtime gate (held pending approval, fail-closed) and produces no
 // static entry.
@@ -81,7 +81,7 @@ func Compile(p *policy.Policy, resolve Resolver) (*MapEntries, error) {
 	if resolve == nil {
 		resolve = StatResolver
 	}
-	me := &MapEntries{TrustByID: map[enforcer.FileID]uint32{}}
+	me := &MapEntries{Verdicts: map[enforcer.FileID]uint32{}}
 	me.Observe = p.Posture == policy.Observe
 	if p.Defaults.Egress == policy.Allow {
 		me.DefaultEgress = 1
@@ -109,9 +109,9 @@ func Compile(p *policy.Policy, resolve Resolver) (*MapEntries, error) {
 		}
 		switch r.Action {
 		case policy.Allow:
-			me.TrustByID[id] |= TrustExec
+			me.Verdicts[id] |= AllowExec
 		case policy.Deny:
-			me.TrustByID[id] |= Denied
+			me.Verdicts[id] |= Denied
 		}
 	}
 

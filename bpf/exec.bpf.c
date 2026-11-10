@@ -4,8 +4,8 @@
  *
  * Closes: C1 (long-path d_path error now denies, before the watched check so a
  * denied binary is refused regardless of parent), A1 (decision on
- * (dev,ino), unlinked/memfd binaries denied), H5 seed (per-kind trust: an exec
- * trust bit, not a shared path trust).
+ * (dev,ino), unlinked/memfd binaries denied), H5 seed (per-kind: an exec
+ * allow bit, not a shared path allow).
  *
  * Verifier-checked on Linux 6.12; behavioral attach-tests pending. See ../docs/HARDENING.md and ../docs/TESTPLAN.md.
  */
@@ -58,17 +58,17 @@ int BPF_PROG(core_bprm_check, struct linux_binprm *bprm, int ret)
 		return 0; /* unwatched tree: only deny applies */
 
 	/* A1: an unlinked / memfd binary has no stable identity. Deny it for a
-	 * watched process regardless of posture - there is nothing to trust. */
+	 * watched process regardless of posture - there is nothing to allow. */
 	if (id_is_zero(id)) {
 		emit(tgid, EV_EXEC, id, 0, buf, n);
 		return -EPERM;
 	}
 
-	/* Trusted-to-exec by identity: allow. */
-	if (id_verdict(id) & ID_TRUST_EXEC)
+	/* Allowed-to-exec by identity: allow. */
+	if (id_verdict(id) & ID_ALLOW_EXEC)
 		return 0;
 
-	/* Not explicitly trusted. Emit for the userspace policy/approval path.
+	/* Not explicitly allowed. Emit for the userspace policy/approval path.
 	 * Under OBSERVE, record as would-deny and allow; under ENFORCE, deny.
 	 * (The full build consults a per-pid preauth table here; this reference
 	 * keeps the default fail-closed.) */

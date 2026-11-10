@@ -56,7 +56,7 @@ int BPF_PROG(core_file_open, struct file *file, int ret)
 		return -EPERM;
 	}
 
-	/* A protected inode (ID_TRUST_OPEN cleared and present as a protect mark
+	/* A protected inode (ID_ALLOW_OPEN cleared and present as a protect mark
 	 * in the full policy map) would be denied here; this reference emits and
 	 * honors posture. */
 	__u8 obs = observe_on();

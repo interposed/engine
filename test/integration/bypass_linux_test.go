@@ -39,28 +39,28 @@ func TestExecDeniedInodeGlobally(t *testing.T) {
 	}
 }
 
-func TestExecTrustedInodeAllowed(t *testing.T) {
-	// A watched process may exec an inode trusted for exec (per-kind trust, H5).
-	p := E.payload(t, "trusted-exec")
+func TestExecAllowedInode(t *testing.T) {
+	// A watched process may exec an inode allowed for exec (per-kind, H5).
+	p := E.payload(t, "allowed-exec")
 	id := E.fileID(t, p)
-	if err := E.ld.TrustExec(id); err != nil {
+	if err := E.ld.AllowExec(id); err != nil {
 		t.Fatal(err)
 	}
 	if got := E.gated(t, E.watch, "exec", p); got != exitOK {
-		t.Fatalf("watched exec of exec-trusted inode: exit %d, want 0 (allowed)", got)
+		t.Fatalf("watched exec of exec-allowed inode: exit %d, want 0 (allowed)", got)
 	}
 }
 
-func TestExecUntrustedWatchedDeniedUnderEnforce(t *testing.T) {
-	// Fail-closed: a watched process execing an un-trusted, non-denied inode
+func TestExecUnknownWatchedDeniedUnderEnforce(t *testing.T) {
+	// Fail-closed: a watched process execing an un-allowed, non-denied inode
 	// is denied under ENFORCE and allowed (recorded) under OBSERVE.
-	p := E.payload(t, "untrusted-exec")
+	p := E.payload(t, "unknown-exec")
 	if got := E.gated(t, E.watch, "exec", p); got != exitBlocked {
-		t.Fatalf("ENFORCE untrusted watched exec: exit %d, want %d (blocked)", got, exitBlocked)
+		t.Fatalf("ENFORCE unknown watched exec: exit %d, want %d (blocked)", got, exitBlocked)
 	}
 	withObserve(t, func() {
 		if got := E.gated(t, E.watch, "exec", p); got != exitOK {
-			t.Fatalf("OBSERVE untrusted watched exec: exit %d, want 0 (recorded, allowed)", got)
+			t.Fatalf("OBSERVE unknown watched exec: exit %d, want 0 (recorded, allowed)", got)
 		}
 	})
 }

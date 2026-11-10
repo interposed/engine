@@ -39,8 +39,8 @@ import (
 
 // Verdict bits mirror enum id_verdict in bpf/common.bpf.h.
 const (
-	idTrustExec uint32 = 1 << 0
-	idTrustOpen uint32 = 1 << 1
+	idAllowExec uint32 = 1 << 0
+	idAllowOpen uint32 = 1 << 1
 	idDenied    uint32 = 1 << 2
 )
 
@@ -97,7 +97,7 @@ var objectNames = []string{
 // sharedMaps are the maps declared in common.bpf.h that every object references
 // and the loader must therefore create once and share.
 var sharedMaps = map[string]bool{
-	"trust_by_id":      true,
+	"verdict_by_id":    true,
 	"watched_pids":     true,
 	"enforcement_mode": true,
 	"events":           true,
@@ -380,7 +380,7 @@ func (l *Loader) DenyBinary(path string) error {
 	if id.Zero() {
 		return fmt.Errorf("loader: %s has no stable identity (unlinked/memfd)", path)
 	}
-	return l.orTrust(id, idDenied)
+	return l.setVerdict(id, idDenied)
 }
 
 func (l *Loader) UndenyBinary(path string) error {
@@ -391,17 +391,17 @@ func (l *Loader) UndenyBinary(path string) error {
 	if id.Zero() {
 		return nil
 	}
-	return l.clearTrust(fileID{Dev: id.Dev, Ino: id.Ino}, idDenied)
+	return l.clearVerdict(fileID{Dev: id.Dev, Ino: id.Ino}, idDenied)
 }
 
 func statID(path string) (enforcer.FileID, error) {
 	return compile.StatResolver(path)
 }
 
-func (l *Loader) orTrust(id enforcer.FileID, bits uint32) error {
-	m := l.maps["trust_by_id"]
+func (l *Loader) setVerdict(id enforcer.FileID, bits uint32) error {
+	m := l.maps["verdict_by_id"]
 	if m == nil {
-		return errors.New("loader: trust_by_id missing")
+		return errors.New("loader: verdict_by_id missing")
 	}
 	k := fileID{Dev: id.Dev, Ino: id.Ino}
 	var cur uint32
@@ -409,10 +409,10 @@ func (l *Loader) orTrust(id enforcer.FileID, bits uint32) error {
 	return m.Update(k, cur|bits, ebpf.UpdateAny)
 }
 
-func (l *Loader) clearTrust(k fileID, bits uint32) error {
-	m := l.maps["trust_by_id"]
+func (l *Loader) clearVerdict(k fileID, bits uint32) error {
+	m := l.maps["verdict_by_id"]
 	if m == nil {
-		return errors.New("loader: trust_by_id missing")
+		return errors.New("loader: verdict_by_id missing")
 	}
 	var cur uint32
 	if err := m.Lookup(k, &cur); err != nil {
@@ -428,13 +428,13 @@ func (l *Loader) clearTrust(k fileID, bits uint32) error {
 	return m.Update(k, cur, ebpf.UpdateAny)
 }
 
-// TrustExec marks an inode exec-trusted (used when programming a policy).
-func (l *Loader) TrustExec(id enforcer.FileID) error { return l.orTrust(id, idTrustExec) }
+// AllowExec marks an inode exec-allowed (used when programming a policy).
+func (l *Loader) AllowExec(id enforcer.FileID) error { return l.setVerdict(id, idAllowExec) }
 
-// DumpTrust reads back the trust_by_id map (diagnostics/tests).
-func (l *Loader) DumpTrust() map[enforcer.FileID]uint32 {
+// DumpVerdicts reads back the verdict_by_id map (diagnostics/tests).
+func (l *Loader) DumpVerdicts() map[enforcer.FileID]uint32 {
 	out := map[enforcer.FileID]uint32{}
-	m := l.maps["trust_by_id"]
+	m := l.maps["verdict_by_id"]
 	if m == nil {
 		return out
 	}
@@ -518,7 +518,7 @@ func (l *Loader) Protect(pid uint32) error {
 
 // ---- policy programming --------------------------------------------------
 
-// Program writes a compiled policy into the maps: inode trust/deny, the
+// Program writes a compiled policy into the maps: inode allow/deny, the
 // egress default, and any egress rules that carry a literal IP. Host and CIDR
 // rules (which need DNS resolution and an LPM trie) are returned as deferred so
 // the caller can resolve them; the open reference programs literal IPs only.
@@ -532,8 +532,8 @@ func (l *Loader) Program(me *compile.MapEntries) (deferred []policy.EgressRule, 
 	if err := l.DefaultEgress(me.DefaultEgress == 1); err != nil {
 		return nil, err
 	}
-	for id, bits := range me.TrustByID {
-		if err := l.orTrust(id, bits); err != nil {
+	for id, bits := range me.Verdicts {
+		if err := l.setVerdict(id, bits); err != nil {
 			return nil, err
 		}
 	}

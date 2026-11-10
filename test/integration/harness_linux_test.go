@@ -224,7 +224,7 @@ func waitStopped(pid int, ws *syscall.WaitStatus) error {
 func (e *env) watch(pid uint32)       { _ = e.ld.Watch(pid) }
 func (e *env) watchEgress(pid uint32) { _ = e.ld.WatchEgress(pid) }
 
-// copyExec copies /bin/true into tmp as a fresh inode we can deny or trust
+// copyExec copies /bin/true into tmp as a fresh inode we can deny or allow
 // without touching any system binary.
 func (e *env) payload(t *testing.T, name string) string {
 	t.Helper()

@@ -69,9 +69,14 @@ type ocsfRecord struct {
 }
 
 func (s *OCSFSink) Emit(ctx context.Context, ev *enforcer.Event) error {
-	decision := "allow"
-	if ev.WouldDeny {
-		decision = "would-deny"
+	// Prefer the runtime's own disposition (allow/deny/quarantine/observe); fall
+	// back to the raw WouldDeny flag for a backend event that was never classified.
+	decision := string(ev.Disposition)
+	if decision == "" {
+		decision = "allow"
+		if ev.WouldDeny {
+			decision = "would-deny"
+		}
 	}
 	rec := ocsfRecord{
 		Time:     ev.At.UnixMilli(),

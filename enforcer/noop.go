@@ -18,6 +18,7 @@ type Noop struct {
 	watched  map[uint32]bool
 	egress   map[uint32]bool
 	denied   map[string]bool
+	allowed  map[FileID]bool
 	observe  bool
 	stopProt bool
 	closed   bool
@@ -29,6 +30,7 @@ func NewNoop() *Noop {
 		watched: map[uint32]bool{},
 		egress:  map[uint32]bool{},
 		denied:  map[string]bool{},
+		allowed: map[FileID]bool{},
 	}
 }
 
@@ -99,6 +101,23 @@ func (n *Noop) SetStopProtect(on bool) error {
 	return nil
 }
 func (n *Noop) Unlock(time.Duration) error { return nil }
+
+// AllowExec records an inode as exec-allowed. On the real loader this promotes a
+// quarantined binary to allowed; here it only records the grant so the runner's
+// approval loop can be driven in tests without a kernel.
+func (n *Noop) AllowExec(id FileID) error {
+	n.mu.Lock()
+	n.allowed[id] = true
+	n.mu.Unlock()
+	return nil
+}
+
+// Allowed reports whether an inode was allowed to exec, for tests.
+func (n *Noop) Allowed(id FileID) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.allowed[id]
+}
 
 func (n *Noop) DenyBinary(path string) error {
 	n.mu.Lock()

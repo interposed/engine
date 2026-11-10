@@ -5,13 +5,16 @@
 // output, nothing that probes the terminal. Scriptable and quiet.
 //
 //	interposed version
+//	interposed run <file.yaml> -- <command> [args...]
 //	interposed policy validate <file.yaml>
 //	interposed policy show     <file.yaml>
 //	interposed policy compile  <file.yaml>
 //
-// The enforcing daemon subcommands (run, watch, status) attach the kernel
-// programs and live in the platform build; this open binary carries the policy
-// and inspection commands that need no privilege.
+// `run` is the standalone enforcing runtime: on Linux with BPF-LSM it attaches
+// the floor and enforces a policy on a process tree, needing root. The policy
+// inspection commands need no privilege and work on any OS. Richer daemon
+// surfaces (live reload, a control socket, per-agent identity) are a platform
+// concern layered on top; the open core runs a policy on a machine by itself.
 package main
 
 import (
@@ -20,6 +23,7 @@ import (
 
 	"github.com/interposed/core/compile"
 	"github.com/interposed/core/policy"
+	"github.com/interposed/core/runner"
 )
 
 // Version is set at build time with -ldflags "-X main.Version=...".
@@ -31,8 +35,13 @@ func main() {
 		os.Exit(2)
 	}
 	switch os.Args[1] {
+	case runner.StubSentinel:
+		// Re-exec trampoline for `run`: stop, wait to be watched, exec the target.
+		runner.RunStub(os.Args[2:])
 	case "version", "-v", "--version":
 		fmt.Printf("interposed %s\n", Version)
+	case "run":
+		os.Exit(runCmd(os.Args[2:]))
 	case "policy":
 		os.Exit(policyCmd(os.Args[2:]))
 	case "help", "-h", "--help":
@@ -49,6 +58,8 @@ func usage(w *os.File) {
 
 usage:
   interposed version
+  interposed run <file.yaml> -- <command> [args...]   enforce a policy on a command (Linux, root)
+  interposed run --pid <pid> <file.yaml>              enforce a policy on a running process tree
   interposed policy validate <file.yaml>   check a policy loads and is valid
   interposed policy show     <file.yaml>   print the normalized policy
   interposed policy compile  <file.yaml>   resolve a policy to kernel-map entries
@@ -88,7 +99,7 @@ func policyCmd(args []string) int {
 		}
 		fmt.Printf("policy %q compiled:\n", p.Name)
 		fmt.Printf("  posture:        %s\n", p.Posture)
-		fmt.Printf("  trust_by_id:    %d inode entries\n", len(me.TrustByID))
+		fmt.Printf("  verdict_by_id:    %d inode entries\n", len(me.Verdicts))
 		fmt.Printf("  egress rules:   %d (default=%s)\n", len(me.EgressRules), egressWord(me.DefaultEgress))
 		if len(me.Unresolved) > 0 {
 			fmt.Printf("  UNRESOLVED exec paths (not on disk): %v\n", me.Unresolved)

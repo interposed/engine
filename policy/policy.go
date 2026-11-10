@@ -20,9 +20,9 @@ import (
 type Action string
 
 const (
-	Allow      Action = "allow"      // permit, no prompt
-	Deny       Action = "deny"       // refuse
-	Quarantine Action = "quarantine" // held pending approval (routed to the ApprovalGate); fail-closed while held
+	Allow      Action = "allow"      // permit, recorded in the policy allow list
+	Deny       Action = "deny"       // refuse, recorded in the policy deny list
+	Quarantine Action = "quarantine" // not in allow or deny: held fail-closed, pending resolution (allow/deny by the session operator, or escalate to another decision-maker)
 )
 
 func (a Action) valid() bool { return a == Allow || a == Deny || a == Quarantine }
@@ -50,8 +50,9 @@ type Policy struct {
 }
 
 // Defaults are the fall-through verdicts when no rule matches. The safe values
-// are deny for egress and file writes and quarantine for exec; an empty Defaults block
-// is normalized to those by Normalize, never to allow.
+// are deny for egress and file writes and quarantine for exec (an unknown binary
+// is held fail-closed, pending resolution); an empty Defaults block is
+// normalized to those by Normalize, never to allow.
 type Defaults struct {
 	Exec      Action `yaml:"exec" json:"exec"`
 	FileWrite Action `yaml:"file_write" json:"file_write"`

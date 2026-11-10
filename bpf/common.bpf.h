@@ -23,7 +23,7 @@
 
 /* ---- identity (Workstream A1) -------------------------------------------
  * A file's stable identity is its superblock device + inode number, read in
- * kernel at decision time. Keying trust/deny on this instead of a path
+ * kernel at decision time. Keying allow/deny on this instead of a path
  * string closes the whole bind-mount / rename / hardlink / symlink alias class
  * (HARDENING C1 companion, H1). The resolved path is kept only as an audit
  * label, never as a decision key for a linked file.
@@ -35,25 +35,25 @@ struct file_id {
 
 /* verdict stored in the identity maps: a BITMASK (not an enumeration of distinct
  * states), so the values MUST be independent bits. They mirror the Go side in
- * compile.go (TrustExec/TrustOpen/Deny = 1<<0/1<<1/1<<2) and the loader;
+ * compile.go (AllowExec/AllowOpen/Deny = 1<<0/1<<1/1<<2) and the loader;
  * a plain 0,1,2,3 enumeration silently breaks the `& ID_DENIED` test
- * (3 overlaps the trust bits) - caught by the kernel-layer tests. */
+ * (3 overlaps the allow bits) - caught by the kernel-layer tests. */
 enum id_verdict {
 	ID_NONE       = 0,
-	ID_TRUST_EXEC = 1 << 0, /* may be exec'd */
-	ID_TRUST_OPEN = 1 << 1, /* may be opened */
+	ID_ALLOW_EXEC = 1 << 0, /* may be exec'd */
+	ID_ALLOW_OPEN = 1 << 1, /* may be opened */
 	ID_DENIED = 1 << 2, /* never exec, never open, never be a rename/link target */
 };
 
-/* trust_by_id / deny_by_id: identity-keyed decision maps. Per-kind trust
- * (H5: a file trusted to exec is not thereby trusted to open) is encoded in the
+/* verdict_by_id / deny_by_id: identity-keyed decision maps. Per-kind verdict
+ * (H5: a file allowed to exec is not thereby allowed to open) is encoded in the
  * value, not by sharing one map across kinds. */
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, 65536);
 	__type(key, struct file_id);
 	__type(value, __u32); /* bitmask of enum id_verdict */
-} trust_by_id SEC(".maps");
+} verdict_by_id SEC(".maps");
 
 /* watched_pids: the registered agent roots. Membership is propagated on fork
  * (guard.bpf.c, C3) and only a *leader* exit removes it (C2). */
@@ -173,7 +173,7 @@ static __always_inline int id_is_zero(struct file_id id)
 
 static __always_inline __u32 id_verdict(struct file_id id)
 {
-	__u32 *v = bpf_map_lookup_elem(&trust_by_id, &id);
+	__u32 *v = bpf_map_lookup_elem(&verdict_by_id, &id);
 	return v ? *v : 0;
 }
 

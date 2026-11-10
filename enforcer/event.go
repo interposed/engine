@@ -69,6 +69,26 @@ func (k EventKind) Mutating() bool {
 	}
 }
 
+// Disposition is how the runtime treated an action. It is set on the Event by
+// the runtime (the kernel floor having already enforced it) so the audit says
+// plainly what happened. Empty means the backend did not classify it; a sink
+// then falls back to the WouldDeny flag.
+//
+// allow/deny/quarantine/observe are what the enforcement runtime records.
+// escalate is a RESOLUTION outcome: when an actor (human or, later, an agent)
+// resolves a quarantined item by delegating it to another decision-maker. That
+// resolution layer rides the identity plane and is not in the open core; the
+// constant is defined so the audit vocabulary is complete.
+type Disposition string
+
+const (
+	DispAllow      Disposition = "allow"      // permitted by the policy allow list
+	DispDeny       Disposition = "deny"       // refused by the policy deny list (deny-by-identity)
+	DispQuarantine Disposition = "quarantine" // not in allow or deny: blocked fail-closed, held pending resolution
+	DispObserve    Disposition = "observe"    // observe posture: computed verdict recorded, allowed through
+	DispEscalate   Disposition = "escalate"   // resolution: a quarantined item delegated to another decision-maker (never mutates policy)
+)
+
 // Event is one observed or gated action. It is what an AuditSink receives and
 // what an IdentityResolver is handed (via Subject) to name the actor.
 type Event struct {
@@ -79,6 +99,9 @@ type Event struct {
 	Process  string
 	ProcArgs []string
 	UID, GID int
+	// Disposition is how the runtime treated this action (allow/deny/escalate/
+	// observe). Set by the runner; empty on a raw backend event.
+	Disposition Disposition
 	// Target is the object of the action: an absolute path (exec/file), a
 	// "host:port" (connect), or a kind-specific token. For inode-identified
 	// decisions it is the human-readable label; FileID carries the match key.
@@ -102,7 +125,7 @@ type Event struct {
 // FileID is a filesystem object's stable identity: the superblock device and
 // inode number, as read in-kernel at decision time. It is the match key the
 // hardened enforcer uses for exec and file decisions, so that a bind-mount,
-// rename, or symlink swap cannot re-point a trusted path at a different file.
+// rename, or symlink swap cannot re-point a allowed path at a different file.
 // The resolved path is kept only as a human label on the Event.
 type FileID struct {
 	Dev uint64 // superblock device (s_dev)
@@ -147,7 +170,7 @@ type PreAuth struct {
 // Enforcer is the portable contract implemented by the Linux BPF-LSM backend
 // and the no-op backend. It is deliberately the stable SUBSET needed to run,
 // watch, and set posture; product-specific controls (per-handle agent egress,
-// loopback shim trust) are an extension the platform adds on top and are not
+// loopback shim allow) are an extension the platform adds on top and are not
 // part of the open core's surface.
 type Enforcer interface {
 	// Start begins delivering events on ch until ctx is cancelled or Close is

@@ -1,0 +1,112 @@
+//go:build unix
+
+package runner
+
+import (
+	"context"
+	"testing"
+
+	"github.com/interposed/core/enforcer"
+)
+
+// captureSink records the events (with their disposition) it was handed.
+type captureSink struct{ evs []*enforcer.Event }
+
+func (s *captureSink) Emit(_ context.Context, ev *enforcer.Event) error {
+	s.evs = append(s.evs, ev)
+	return nil
+}
+func (s *captureSink) Close() error { return nil }
+
+func testConfig(t *testing.T, observe bool, deny map[enforcer.FileID]bool) (Config, *enforcer.Noop, *captureSink) {
+	t.Helper()
+	n := enforcer.NewNoop()
+	sink := &captureSink{}
+	c := Config{
+		Backend: n,
+		Observe: observe,
+		Deny:    deny,
+		Sink:    sink,
+		Resolve: func(string) (enforcer.FileID, error) { return enforcer.FileID{}, nil },
+	}
+	c, err := c.withDefaults()
+	if err != nil {
+		t.Fatalf("withDefaults: %v", err)
+	}
+	return c, n, sink
+}
+
+func execEvent(dev, ino uint64, target string) *enforcer.Event {
+	return &enforcer.Event{Kind: enforcer.KindExec, PID: 1234, Target: target, FileID: enforcer.FileID{Dev: dev, Ino: ino}}
+}
+
+func TestClassify(t *testing.T) {
+	deny := map[enforcer.FileID]bool{{Dev: 1, Ino: 10}: true}
+	cases := []struct {
+		name string
+		ev   *enforcer.Event
+		want outcome
+	}{
+		{"unknown exec quarantines", execEvent(1, 20, "/usr/bin/curl"), outQuarantine},
+		{"denied inode is deny", execEvent(1, 10, "/evil"), outDenied},
+		{"inode-less exec is deny", execEvent(0, 0, "(memfd)"), outDenied},
+	}
+	for _, tc := range cases {
+		if got := classify(tc.ev, deny); got != tc.want {
+			t.Errorf("%s: classify = %d, want %d", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestUnknownExecQuarantines(t *testing.T) {
+	c, n, sink := testConfig(t, false, nil)
+	id := enforcer.FileID{Dev: 1, Ino: 20}
+	c.handle(context.Background(), execEvent(id.Dev, id.Ino, "/usr/bin/curl"))
+
+	if len(sink.evs) != 1 || sink.evs[0].Disposition != enforcer.DispQuarantine {
+		t.Fatalf("audit disposition = %q, want quarantine", dispOf(sink))
+	}
+	if n.Allowed(id) {
+		t.Fatal("a quarantined inode must not be allowed by the run (resolution is a separate layer)")
+	}
+}
+
+func TestDeniedInodeRecordedAsDeny(t *testing.T) {
+	id := enforcer.FileID{Dev: 1, Ino: 10}
+	c, n, sink := testConfig(t, false, map[enforcer.FileID]bool{id: true})
+	c.handle(context.Background(), execEvent(id.Dev, id.Ino, "/evil"))
+
+	if sink.evs[0].Disposition != enforcer.DispDeny {
+		t.Fatalf("audit disposition = %q, want deny", sink.evs[0].Disposition)
+	}
+	if n.Allowed(id) {
+		t.Fatal("a policy-denied inode must never become allowed")
+	}
+}
+
+func TestObserveRecordsAsObserve(t *testing.T) {
+	c, _, sink := testConfig(t, true /* observe */, nil)
+	id := enforcer.FileID{Dev: 1, Ino: 20}
+	c.handle(context.Background(), execEvent(id.Dev, id.Ino, "/usr/bin/curl"))
+	if sink.evs[0].Disposition != enforcer.DispObserve {
+		t.Fatalf("audit disposition = %q, want observe", sink.evs[0].Disposition)
+	}
+}
+
+func TestNonExecIsAuditedNotClassified(t *testing.T) {
+	c, _, sink := testConfig(t, false, nil)
+	c.handle(context.Background(), &enforcer.Event{Kind: enforcer.KindConnect, Target: "1.1.1.1:443"})
+	if len(sink.evs) != 1 {
+		t.Fatalf("non-exec event not audited (%d sink writes)", len(sink.evs))
+	}
+	if sink.evs[0].Disposition != "" {
+		t.Fatalf("non-exec event got a disposition %q; runner v1 classifies exec only", sink.evs[0].Disposition)
+	}
+}
+
+func dispOf(s *captureSink) enforcer.Disposition {
+	if len(s.evs) == 0 {
+		return "(none)"
+	}
+	return s.evs[0].Disposition
+}

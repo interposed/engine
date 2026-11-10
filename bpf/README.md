@@ -38,7 +38,7 @@ intended ones, not the generated ones.
 ## Map-shape note (A1)
 
 Identity maps are keyed on `struct file_id { __u64 dev; __u64 ino; }` instead of
-a path hash, so a bind-mount, rename, hardlink, or symlink swap cannot re-point a
-trusted entry at a different file. The resolved path is kept only for the audit
+a path hash, so a bind-mount, rename, hardlink, or symlink swap cannot re-point an
+allowed entry at a different file. The resolved path is kept only for the audit
 label. The path-hash maps remain for the few cases with no stable on-disk
 identity (and those default to deny for exec, per A1).
