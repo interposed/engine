@@ -160,7 +160,13 @@ int BPF_PROG(core_sendmsg, struct socket *sock, struct msghdr *msg, int size, in
 
 /* socket_create: allowlist the families an agent legitimately needs, deny
  * raw/packet, and (H4) restrict AF_NETLINK to the route + uevent protocols so
- * the nf_tables LPE surface is not reachable. */
+ * the nf_tables LPE surface is not reachable.
+ *
+ * The SOCK_RAW deny is scoped to the IP families (AF_INET/AF_INET6), so raw IP
+ * sockets stay denied while rtnetlink over SOCK_RAW - the path ip/ss and glibc
+ * getaddrinfo use - is decided by the netlink protocol allowlist, not blanket-
+ * denied. The nf_tables LPE surface is denied regardless of socket type.
+ * Covered by TestNetlinkRestricted and TestRtnetlinkRawAllowed. */
 SEC("lsm/socket_create")
 int BPF_PROG(core_socket_create, int family, int type, int protocol, int kern, int ret)
 {
@@ -172,20 +178,24 @@ int BPF_PROG(core_socket_create, int family, int type, int protocol, int kern, i
 	if (watched_val(tgid) == 0)
 		return 0;
 
-	if (type == SOCK_RAW)
-		goto deny; /* no raw sockets for a watched agent */
-
 	switch (family) {
 	case AF_INET:
 	case AF_INET6:
+		if (type == SOCK_RAW)
+			goto deny; /* no raw IP sockets for a watched agent */
+		return 0;
 	case AF_UNIX:
 		return 0;
 	case AF_NETLINK:
+		/* rtnetlink / uevent are allowed over either SOCK_RAW or SOCK_DGRAM
+		 * (the SOCK_RAW path is what ip/ss and glibc getaddrinfo use); the
+		 * nf_tables LPE surface (NETLINK_NETFILTER etc.) is denied regardless
+		 * of socket type. */
 		if (protocol == NETLINK_ROUTE || protocol == NETLINK_KOBJECT_UEVENT)
 			return 0;
 		goto deny; /* H4: deny NETLINK_NETFILTER etc. */
 	default:
-		goto deny; /* AF_PACKET / AF_XDP / AF_VSOCK / ... */
+		goto deny; /* AF_PACKET / AF_XDP / AF_VSOCK / raw everything else */
 	}
 deny:
 	{

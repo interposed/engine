@@ -263,6 +263,7 @@ func (e *env) fileID(t *testing.T, path string) enforcer.FileID {
 func fmtInt(i int) string { return fmt.Sprintf("%d", i) }
 
 const (
-	exitBlocked = 42
-	exitOK      = 0
+	exitBlocked      = 42
+	exitOK           = 0
+	exitInconclusive = 3 // helper could not run the primitive (e.g. io_uring off): skip, never pass
 )

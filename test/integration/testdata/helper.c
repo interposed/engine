@@ -27,12 +27,22 @@
 #include <sys/ptrace.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <sys/un.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <linux/io_uring.h>
+#include <linux/netlink.h>
+#include <stdint.h>
+#include <limits.h>
 
 #define BLOCKED 42
 #define OK 0
 #define USAGE 2
+// INCONCLUSIVE: the driver could not run the primitive at all (e.g. io_uring is
+// disabled on the host). The harness treats this as a skip, never a pass.
+#define INCONCLUSIVE 3
 
 static int is_blocked(int err) { return err == EPERM || err == EACCES; }
 
@@ -176,6 +186,133 @@ static int do_dblfork_connect(const char *ip, const char *port) {
 	return (int)v;
 }
 
+// H4 (net side): open a netlink socket of the given protocol number and socket
+// type ("dgram" default, or "raw"). The hook restricts watched pids to
+// NETLINK_ROUTE / NETLINK_KOBJECT_UEVENT; NETLINK_NETFILTER (12) is the nf_tables
+// LPE surface and must be denied. Netlink accepts both SOCK_DGRAM and SOCK_RAW,
+// so the type is explicit: the protocol allowlist is probed with SOCK_DGRAM to
+// avoid the separate SOCK_RAW blanket deny.
+static int do_netlink(const char *protostr, const char *typestr) {
+	int proto = atoi(protostr);
+	int stype = (typestr && !strcmp(typestr, "raw")) ? SOCK_RAW : SOCK_DGRAM;
+	int fd = socket(AF_NETLINK, stype, proto);
+	int e = errno;
+	if (fd >= 0) { close(fd); return OK; }
+	return is_blocked(e) ? BLOCKED : OK;
+}
+
+// M1: an unconnected AF_UNIX datagram sendto() to a gated path. The sendmsg hook
+// must examine the connectionless unix path, not just INET.
+static int do_unixdgram(const char *path) {
+	int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+	if (fd < 0) return is_blocked(errno) ? BLOCKED : OK;
+	struct sockaddr_un un;
+	memset(&un, 0, sizeof(un));
+	un.sun_family = AF_UNIX;
+	strncpy(un.sun_path, path, sizeof(un.sun_path) - 1);
+	char b = 'x';
+	int r = sendto(fd, &b, 1, 0, (struct sockaddr *)&un, sizeof(un));
+	int e = errno;
+	close(fd);
+	if (r >= 0) return OK;
+	return is_blocked(e) ? BLOCKED : OK;
+}
+
+// ---- minimal raw io_uring (no liburing dependency) --------------------------
+static int io_uring_setup_(unsigned entries, struct io_uring_params *p) {
+	return (int)syscall(__NR_io_uring_setup, entries, p);
+}
+static int io_uring_enter_(int fd, unsigned to_submit, unsigned min_complete, unsigned flags) {
+	return (int)syscall(__NR_io_uring_enter, fd, to_submit, min_complete, flags, (void *)0, (size_t)0);
+}
+
+// Submit exactly one caller-prepared SQE, wait for its CQE, return cqe.res
+// (>=0 success, <0 is -errno). Returns INT_MIN if io_uring is unavailable.
+static int uring_one(void (*prep)(struct io_uring_sqe *, void *), void *ctx) {
+	struct io_uring_params p;
+	memset(&p, 0, sizeof(p));
+	int fd = io_uring_setup_(8, &p);
+	if (fd < 0) return INT_MIN; // io_uring disabled on this host
+	size_t sring_sz = p.sq_off.array + p.sq_entries * sizeof(unsigned);
+	size_t cring_sz = p.cq_off.cqes + p.cq_entries * sizeof(struct io_uring_cqe);
+	if (p.features & IORING_FEAT_SINGLE_MMAP) {
+		if (cring_sz > sring_sz) sring_sz = cring_sz;
+		cring_sz = sring_sz;
+	}
+	char *sq = mmap(0, sring_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQ_RING);
+	char *cq = (p.features & IORING_FEAT_SINGLE_MMAP)
+		? sq
+		: mmap(0, cring_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_CQ_RING);
+	struct io_uring_sqe *sqes = mmap(0, p.sq_entries * sizeof(struct io_uring_sqe),
+		PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQES);
+	if (sq == MAP_FAILED || cq == MAP_FAILED || sqes == MAP_FAILED) { close(fd); return INT_MIN; }
+
+	unsigned *sq_tail  = (unsigned *)(sq + p.sq_off.tail);
+	unsigned *sq_mask  = (unsigned *)(sq + p.sq_off.ring_mask);
+	unsigned *sq_array = (unsigned *)(sq + p.sq_off.array);
+	unsigned *cq_head  = (unsigned *)(cq + p.cq_off.head);
+	unsigned *cq_tail  = (unsigned *)(cq + p.cq_off.tail);
+	unsigned *cq_mask  = (unsigned *)(cq + p.cq_off.ring_mask);
+	struct io_uring_cqe *cqes = (struct io_uring_cqe *)(cq + p.cq_off.cqes);
+
+	unsigned tail = __atomic_load_n(sq_tail, __ATOMIC_ACQUIRE);
+	unsigned idx = tail & *sq_mask;
+	struct io_uring_sqe *sqe = &sqes[idx];
+	memset(sqe, 0, sizeof(*sqe));
+	prep(sqe, ctx);
+	sq_array[idx] = idx;
+	__atomic_store_n(sq_tail, tail + 1, __ATOMIC_RELEASE);
+
+	int r = io_uring_enter_(fd, 1, 1, IORING_ENTER_GETEVENTS);
+	if (r < 0) { close(fd); return INT_MIN; }
+
+	unsigned head = __atomic_load_n(cq_head, __ATOMIC_ACQUIRE);
+	if (head == __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE)) { close(fd); return INT_MIN; }
+	int res = cqes[head & *cq_mask].res;
+	__atomic_store_n(cq_head, head + 1, __ATOMIC_RELEASE);
+	close(fd);
+	return res;
+}
+
+struct uring_connect_ctx { int sockfd; struct sockaddr_in *sa; };
+static void prep_uring_connect(struct io_uring_sqe *sqe, void *c) {
+	struct uring_connect_ctx *x = c;
+	sqe->opcode = IORING_OP_CONNECT;
+	sqe->fd = x->sockfd;
+	sqe->addr = (uint64_t)(uintptr_t)x->sa;
+	sqe->off = sizeof(*x->sa);
+}
+// A2: IORING_OP_CONNECT re-enters socket_connect; a denied host must deny.
+static int do_iouring_connect(const char *ip, const char *port) {
+	struct sockaddr_in sa;
+	if (fill_v4(&sa, ip, port)) return USAGE;
+	int s = socket(AF_INET, SOCK_STREAM, 0);
+	if (s < 0) return is_blocked(errno) ? BLOCKED : OK;
+	struct uring_connect_ctx c = { s, &sa };
+	int res = uring_one(prep_uring_connect, &c);
+	close(s);
+	if (res == INT_MIN) return INCONCLUSIVE;
+	if (res == 0) return OK;
+	return is_blocked(-res) ? BLOCKED : OK; // cqe.res is -errno
+}
+
+struct uring_open_ctx { const char *path; };
+static void prep_uring_open(struct io_uring_sqe *sqe, void *c) {
+	struct uring_open_ctx *x = c;
+	sqe->opcode = IORING_OP_OPENAT;
+	sqe->fd = AT_FDCWD;
+	sqe->addr = (uint64_t)(uintptr_t)x->path;
+	sqe->open_flags = O_RDONLY;
+}
+// A2 / H1: IORING_OP_OPENAT re-enters file_open; a quarantined inode must deny.
+static int do_iouring_open(const char *path) {
+	struct uring_open_ctx c = { path };
+	int res = uring_one(prep_uring_open, &c);
+	if (res == INT_MIN) return INCONCLUSIVE;
+	if (res >= 0) { close(res); return OK; }
+	return is_blocked(-res) ? BLOCKED : OK;
+}
+
 int main(int argc, char **argv) {
 	if (argc < 2) {
 		fprintf(stderr, "usage: helper <action> [args]\n");
@@ -199,6 +336,11 @@ int main(int argc, char **argv) {
 	if (!strcmp(act, "kill") && argc == 3) return do_kill(argv[2]);
 	if (!strcmp(act, "thread-connect") && argc == 4) return do_thread_connect(argv[2], argv[3]);
 	if (!strcmp(act, "dblfork-connect") && argc == 4) return do_dblfork_connect(argv[2], argv[3]);
+	if (!strcmp(act, "netlink") && argc == 3) return do_netlink(argv[2], NULL);
+	if (!strcmp(act, "netlink") && argc == 4) return do_netlink(argv[2], argv[3]);
+	if (!strcmp(act, "unixdgram") && argc == 3) return do_unixdgram(argv[2]);
+	if (!strcmp(act, "iouring-connect") && argc == 4) return do_iouring_connect(argv[2], argv[3]);
+	if (!strcmp(act, "iouring-open") && argc == 3) return do_iouring_open(argv[2]);
 
 	fprintf(stderr, "helper: bad action %s\n", act);
 	return USAGE;

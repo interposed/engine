@@ -9,7 +9,9 @@ package integration
 
 import (
 	"net"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"syscall"
 	"testing"
 )
@@ -210,13 +212,111 @@ func TestWatchedCannotKillProtected(t *testing.T) {
 	}
 }
 
-// ---- io_uring (A2) --------------------------------------------------------
+// ---- io_uring (A2 / H1) ---------------------------------------------------
 
-func TestIOUringCommandSurface(t *testing.T) {
-	// The io_uring command/credential hooks are verifier-checked and attached.
-	// A behavioral proof needs a liburing driver; until that harness lands this
-	// asserts the hooks are present (attached) rather than silently passing.
-	t.Skip("io_uring behavioral driver (liburing) pending; hooks verifier-checked + attached (see loader attach count)")
+func TestIOUringEgressDenied(t *testing.T) {
+	// IORING_OP_CONNECT re-enters socket_connect: a denied host must be denied on
+	// the async path too, not just the syscall path. Raw io_uring, no liburing.
+	got := E.gated(t, E.watch, "iouring-connect", E.deniedIP, E.dport())
+	if got == exitInconclusive {
+		t.Skip("io_uring unavailable on this host (io_uring_disabled); hooks attached, driver could not run")
+	}
+	if got != exitBlocked {
+		t.Fatalf("io_uring connect to denied host: exit %d, want %d (blocked)", got, exitBlocked)
+	}
+}
+
+func TestIOUringOpenQuarantineDenied(t *testing.T) {
+	// IORING_OP_OPENAT re-enters file_open: a quarantined inode must be denied via
+	// io_uring, closing the "io_uring bypasses the file gate" gap (H1 async form).
+	f := E.dataFile(t, "uring-quar.bin", "classified")
+	if err := E.ld.QuarantineBinary(f); err != nil {
+		t.Fatal(err)
+	}
+	got := E.gated(t, E.watch, "iouring-open", f)
+	if got == exitInconclusive {
+		t.Skip("io_uring unavailable on this host; hooks attached, driver could not run")
+	}
+	if got != exitBlocked {
+		t.Fatalf("io_uring openat of quarantined inode: exit %d, want %d (blocked)", got, exitBlocked)
+	}
+}
+
+// ---- long-path fail-closed (C1) -------------------------------------------
+
+func TestLongPathEnforced(t *testing.T) {
+	// C1: build an absolute path > 300 bytes so bpf_d_path fails (-ENAMETOOLONG).
+	// Enforcement must fail CLOSED on the unresolvable path; the old code returned
+	// 0 = allow on the d_path error, a total bypass of exec/file/quarantine for
+	// anything buried deep enough.
+	deep := E.tmp
+	const comp = "d234567890123456789012345678901234567890123456789" // 49 chars
+	for len(deep) < 320 {
+		deep = filepath.Join(deep, comp)
+	}
+	if err := os.MkdirAll(deep, 0o755); err != nil {
+		t.Skipf("cannot build deep dir (len %d): %v", len(deep), err)
+	}
+	data, err := os.ReadFile("/bin/true")
+	if err != nil {
+		t.Skipf("no /bin/true to copy: %v", err)
+	}
+	pl := filepath.Join(deep, "payload")
+	if err := os.WriteFile(pl, data, 0o755); err != nil {
+		t.Fatalf("write deep payload: %v", err)
+	}
+	if len(pl) < 300 {
+		t.Skipf("deep path only %d bytes, need >= 300", len(pl))
+	}
+	if err := E.ld.QuarantineBinary(pl); err != nil {
+		t.Fatal(err)
+	}
+	// Exec of the quarantined payload buried at depth: DENIED (global).
+	if got := E.gated(t, nil, "exec", pl); got != exitBlocked {
+		t.Fatalf("exec of quarantined payload at %d-byte path: exit %d, want %d (blocked)", len(pl), got, exitBlocked)
+	}
+	// Open-for-write at depth under watch: DENIED (fail-closed on the long path).
+	df := filepath.Join(deep, "writable")
+	if err := os.WriteFile(df, []byte("x"), 0o644); err != nil {
+		t.Fatalf("write deep data file: %v", err)
+	}
+	if got := E.gated(t, E.watch, "openw", df); got != exitBlocked {
+		t.Fatalf("watched write at %d-byte path: exit %d, want %d (blocked)", len(df), got, exitBlocked)
+	}
+}
+
+// ---- netlink restriction (H4, net side) -----------------------------------
+
+func TestNetlinkRestricted(t *testing.T) {
+	// H4: a watched pid may not open the nf_tables netlink surface (the common LPE
+	// route via unprivileged userns), but ordinary NETLINK_ROUTE stays allowed.
+	// Netlink accepts both SOCK_DGRAM and SOCK_RAW; probe the protocol allowlist
+	// with SOCK_DGRAM so the separate SOCK_RAW blanket deny (TestRawNetlinkDenied)
+	// does not mask it.
+	const netlinkNetfilter = "12" // NETLINK_NETFILTER
+	if got := E.gated(t, E.watch, "netlink", netlinkNetfilter, "dgram"); got != exitBlocked {
+		t.Fatalf("watched NETLINK_NETFILTER socket: exit %d, want %d (denied)", got, exitBlocked)
+	}
+	const netlinkRoute = "0" // NETLINK_ROUTE
+	if got := E.gated(t, E.watch, "netlink", netlinkRoute, "dgram"); got != exitOK {
+		t.Fatalf("watched NETLINK_ROUTE socket: exit %d, want 0 (allowed)", got)
+	}
+}
+
+// TestRtnetlinkRawAllowed proves the SOCK_RAW deny is scoped to the IP families:
+// rtnetlink (NETLINK_ROUTE) over SOCK_RAW - the path iproute2 and glibc
+// getaddrinfo take - is allowed for a watched pid, while the nf_tables LPE
+// surface (NETLINK_NETFILTER) stays denied even over SOCK_RAW. Together with
+// TestRawSocketDenied (raw IP still denied) this pins the scoped guard.
+func TestRtnetlinkRawAllowed(t *testing.T) {
+	const netlinkRoute = "0" // NETLINK_ROUTE, SOCK_RAW
+	if got := E.gated(t, E.watch, "netlink", netlinkRoute, "raw"); got != exitOK {
+		t.Fatalf("watched NETLINK_ROUTE/SOCK_RAW socket: exit %d, want 0 (allowed)", got)
+	}
+	const netlinkNetfilter = "12" // NETLINK_NETFILTER, SOCK_RAW — still the LPE surface
+	if got := E.gated(t, E.watch, "netlink", netlinkNetfilter, "raw"); got != exitBlocked {
+		t.Fatalf("watched NETLINK_NETFILTER/SOCK_RAW socket: exit %d, want %d (denied)", got, exitBlocked)
+	}
 }
 
 // ---- helpers --------------------------------------------------------------

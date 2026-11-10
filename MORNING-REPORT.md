@@ -6,14 +6,19 @@ touched**. human-gate got one small local, uncommitted adapter (below).
 
 ## Headlines (updated — loader built, kernel layer green)
 
-1. **The loader is built and the behavioral kernel layer is GREEN on two
-   kernels.** `loader/` (cilium/ebpf) loads the five objects, shares the common
-   maps, attaches every hook, and runs — and the 19-case behavioral suite passes
-   on **Linux 6.12.107 (Debian 13)** and **7.0.0-27 (Ubuntu 26.04)**, one CO-RE
-   build on both, alongside a live interpose daemon with zero disruption. The
-   three criticals (C1/C2/C3), inode identity (A1), mutation (A3/H1), egress
-   (H2), NAT64/v4-mapped, raw-socket (H4) and self-protection are now *proven*,
-   not just verifier-valid. Full results: `docs/TESTMATRIX.md`.
+1. **Proven, not just compiled.** **22 behavioral cases pass on 6.12 and 7.0,
+   no skips.** The three criticals (C1/C2/C3), inode identity, mutation/quarantine-
+   alias, egress, NAT64, raw-socket, self-protection, the **io_uring async surface**
+   (`IORING_OP_CONNECT` / `IORING_OP_OPENAT` both denied), the **C1 long-path**
+   fail-closed (dedicated >300-byte case), and the **H4 netlink** restriction
+   (`NETLINK_NETFILTER` denied, `NETLINK_ROUTE` allowed) are now **behaviorally
+   denied on a live kernel**, not just verifier-valid. The loader (`loader/`,
+   cilium/ebpf) loads the five objects, shares the common maps, attaches every
+   hook, and reads events - and `Close()` fully reverses the attach (nothing
+   pinned). One CO-RE build runs on both kernels (Debian 6.12 / Ubuntu 7.0),
+   alongside the live interpose daemon with zero disruption. The io_uring driver
+   is raw (no liburing), so nothing is installed on the live boxes. Full results
+   and the per-mechanism detail: `docs/TESTMATRIX.md`.
 2. **The matrix earned its keep** — it caught three real defects the verifier
    could not (a quarantine bitmask contract bug, a dev-encoding mismatch, and a
    kernel-7.0 verifier rejection that 6.12 masked). All fixed and re-proven green.
@@ -21,8 +26,11 @@ touched**. human-gate got one small local, uncommitted adapter (below).
    `LICENSE` (Apache-2.0, Go) + `bpf/LICENSE` (GPL-2.0, BPF). The internal
    `docs/DECISIONS.md` is now **out of git** (gitignored), as you asked.
 4. **The gate still holds:** no public tag until the kernel layer is green across
-   the *full* 6.1+ matrix. Two kernels are proven; 6.1/6.6 LTS and io_uring
-   behavioral remain. Nothing is pushed.
+   the *full* 6.1+ matrix. Two kernels are proven; 6.1/6.6 LTS remain, plus the
+   remaining open items (H3 persistence, H4 userns/chroot ns-side, H5 exec-soft).
+   The `SOCK_RAW` netlink scope finding is now fixed (raw deny scoped to the IP
+   families; rtnetlink `SOCK_RAW` allowed, raw IP still denied; objects rebuilt on
+   the 6.12/clang-19 host and re-proven green on both kernels). Nothing is pushed.
 5. `interposed` (`core-stack/`, remote `interposed/interposed`) composes core +
    aauth-go + human-gate; every competitor/product name stays scrubbed.
 
