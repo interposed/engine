@@ -1,0 +1,13 @@
+# Go
+/bin/
+*.test
+*.out
+coverage.*
+
+# BPF build artifacts (generated .o / skeletons are built on Linux, not checked in)
+*.bpf.o
+vmlinux.h
+
+# editor / OS
+.DS_Store
+*.swp

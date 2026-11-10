@@ -1,0 +1,30 @@
+# agent-strict: a default-deny profile for an autonomous agent.
+# Egress is default-deny with a small allowlist; the cloud metadata address is
+# denied explicitly so no allowlist entry can ever shadow it. Exec defaults to
+# "ask" (routed to the approval gate when one is wired, denied otherwise).
+# File writes under sensitive trees are denied outright.
+version: 1
+name: agent-strict
+posture: enforce
+
+defaults:
+  exec: ask
+  file_write: deny
+  egress: deny
+
+egress:
+  # Hard floor: metadata + link-local, denied before any allow is considered.
+  - {action: deny, cidr: "169.254.0.0/16"}
+  - {action: deny, cidr: "fd00:ec2::254/128"}
+  # Allowlist for a model-backed agent.
+  - {action: allow, host: "*.anthropic.com", port: 443}
+  - {action: allow, host: "api.github.com", port: 443}
+
+exec:
+  - {action: allow, path: "/usr/bin/git"}
+  - {action: allow, path: "/usr/bin/python3"}
+
+file:
+  - {action: deny, path: "/etc"}
+  - {action: deny, path: "/root/.ssh"}
+  - {action: ask, path: "/home"}

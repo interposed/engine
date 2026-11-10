@@ -1,0 +1,22 @@
+# observe: the same rule set as agent-strict but in OBSERVE posture. A policy
+# deny is recorded as a would-deny and allowed through, so you can watch what an
+# agent would be blocked from doing before you switch to enforce. Integrity
+# denials (self-protection, quarantine) stay hard regardless of posture.
+version: 1
+name: observe
+posture: observe
+
+defaults:
+  exec: ask
+  file_write: deny
+  egress: deny
+
+egress:
+  - {action: deny, cidr: "169.254.0.0/16"}
+  - {action: allow, host: "*.anthropic.com", port: 443}
+
+exec:
+  - {action: allow, path: "/usr/bin/git"}
+
+file:
+  - {action: deny, path: "/etc"}
