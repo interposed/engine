@@ -48,8 +48,8 @@ The first two were invisible on a verifier-only run; the third was invisible on
 |---|---|---|
 | `ExecDeniedInodeWatched` | watched exec of a denied inode is denied | A1 |
 | `ExecDeniedInodeGlobally` | deny is global: even an unwatched exec is denied | A1 |
-| `ExecTrustedInodeAllowed` | per-inode exec trust allows (per-kind trust) | H5 |
-| `ExecUntrustedWatchedDeniedUnderEnforce` | fail-closed under ENFORCE, recorded under OBSERVE | posture |
+| `ExecAllowedInode` | per-inode exec allow (per-kind) | H5 |
+| `ExecUnknownWatchedDeniedUnderEnforce` | fail-closed under ENFORCE, recorded under OBSERVE | posture |
 | `FileOpenDeniedInode` | open of a denied inode denied (watched + global) | A1 |
 | `WatchedWritePosture` | watched write denied (ENFORCE) / recorded (OBSERVE) | posture |
 | `DeniedInodeMutationBlocked/{hardlink,rename,truncate}` | deny can't be shed by aliasing the inode | H1 / A3 |
@@ -130,9 +130,9 @@ match the kernel's own encoding — the `kernelDev` fix (MKDEV vs `new_encode_de
 is what makes the key line up on block-backed filesystems. `ExecDeniedInode*`
 proves exec of a denied inode is denied both for a watched process and
 **globally** (deny is not scoped to the watch set); `FileOpenDeniedInode`
-proves the same on the `file_open` path; `ExecTrustedInodeAllowed` proves trust
-is *per-kind* (an exec-trusted inode is allowed to exec but is not thereby
-open-trusted). The bitmask fix (`ID_TRUST_EXEC/OPEN/DENIED` as `1<<0/1/2`)
+proves the same on the `file_open` path; `ExecAllowedInode` proves allow
+is *per-kind* (an exec-allowed inode is allowed to exec but is not thereby
+open-allowed). The bitmask fix (`ID_ALLOW_EXEC/OPEN/DENIED` as `1<<0/1/2`)
 is what makes those per-kind bits separable — the bug it replaced made
 deny never match at all.
 

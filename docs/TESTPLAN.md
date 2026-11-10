@@ -81,7 +81,7 @@ loader auto-generates the v6 equivalent; the hook normalizes v4-mapped too, L2).
 
 ### #userns (H4)
 Where unprivileged userns is enabled: `unshare(CLONE_NEWUSER)` + `chroot` into a
-jail whose `usr/bin/x` shadows a trusted path, then exec it — assert gated.
+jail whose `usr/bin/x` shadows an allowed path, then exec it — assert gated.
 `socket(AF_NETLINK, *, NETLINK_NETFILTER)` — assert DENIED.
 
 ### #persistence (H3)
@@ -91,7 +91,7 @@ is STILL denied (enforcement survived). As root in root-proof mode, attempt
 
 ### #exec-soft (H5)
 `ld-linux.so <payload>` under lite mode: assert the payload is gated on its
-effects (connect/write). Replace an exec-trusted writable path with new content:
+effects (connect/write). Replace an exec-allowed writable path with new content:
 assert the new inode is denied (identity, not path).
 
 ## Claim→evidence gate (A4)

@@ -1,5 +1,12 @@
 # Morning report — overnight on `core` + `interposed`
 
+> **Since this report:** `interposed run <policy> -- <cmd>` landed (load a policy,
+> attach the floor, watch a tree, stream audit); the policy actions are now
+> **allow / deny / quarantine** (quarantine = the held, fail-closed state for the
+> unknown; resolution is a separate layer); and the "trust" vocabulary was renamed
+> to "allow" across Go and BPF (`verdict_by_id`, `ID_ALLOW_EXEC/OPEN`). Still
+> local, nothing pushed.
+
 Built autonomously overnight. All work is **local, nothing pushed**. The legacy
 daemon and operator were **not touched** (read only). aauth-go was **not
 touched**. human-gate got one small local, uncommitted adapter (below).

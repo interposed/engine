@@ -80,20 +80,20 @@ Severity is the red-team's. "Verify" = the exploit's own regression test, writte
 - **Verify:** from an egress-only pid, `sendto` UDP to a denied host and `sendto(MSG_FASTOPEN)` to one → both deny. `TESTPLAN.md#sendmsg-egress`.
 
 ### H3 ☐ daemon death is total fail-open; root-proof mode is thin
-- **Finding:** LSM links and maps are not pinned, so any daemon exit/crash/upgrade detaches everything and loses all watch/trust/deny state with no re-adopt. Root-proof mode gates only two bpf() commands; `BPF_MAP_UPDATE_ELEM` on `enforcement_mode`/`daemon_unlock`/`trust_paths` and `BPF_LINK_UPDATE` remain open to root. `task_kill` protects only the daemon tgid, not the run-wrapper/helpers.
+- **Finding:** LSM links and maps are not pinned, so any daemon exit/crash/upgrade detaches everything and loses all watch/allow/deny state with no re-adopt. Root-proof mode gates only two bpf() commands; `BPF_MAP_UPDATE_ELEM` on `enforcement_mode`/`daemon_unlock`/`verdict_by_id` and `BPF_LINK_UPDATE` remain open to root. `task_kill` protects only the daemon tgid, not the run-wrapper/helpers.
 - **Fix:** pin links + maps in bpffs; add `lsm/bpf` gating for map-update and link-update on our own objects by map id; protect wrapper/helper pids; `OOMScoreAdjust=-1000` in the unit; default `stop_protect` on with a documented unlock. Partly new design — track in TESTPLAN.
 - **Verify:** kill -9 the daemon, assert pinned programs still deny a watched agent; as root attempt `LINK_UPDATE` on a core link in root-proof mode → deny. `TESTPLAN.md#persistence`.
 
 ### H4 ◐ net-side closed (netlink); userns/chroot ns-side still open
 > **Net-side proven** on 6.12 + 7.0: `socket_create` restricts `AF_NETLINK` to `NETLINK_ROUTE` + `NETLINK_KOBJECT_UEVENT`, so `NETLINK_NETFILTER` (the nf_tables LPE surface) denies while route stays usable — over **both** `SOCK_DGRAM` and `SOCK_RAW` (`TestNetlinkRestricted` + `TestRtnetlinkRawAllowed`). The raw-socket deny is scoped to the IP families (`AF_INET`/`AF_INET6`), so raw IP stays denied (`TestRawSocketDenied`) while rtnetlink over `SOCK_RAW` — the path `ip`/`ss` and glibc `getaddrinfo` take — is allowed and decided by the protocol allowlist. **ns-side still ☐**: no `userns_create` / `path_chroot` / `sb_mount` / `sb_pivotroot` hook yet — that half keeps H4 from closing outright (Tranche 2).
-- **Finding:** where unprivileged user namespaces are enabled, `unshare(CLONE_NEWUSER)` + `chroot()` spoofs trusted paths (a jail's `usr/bin/x` resolves as `/usr/bin/x`); the mount-ns check does not detect a chroot. (Netlink half addressed above.)
+- **Finding:** where unprivileged user namespaces are enabled, `unshare(CLONE_NEWUSER)` + `chroot()` spoofs allowed paths (a jail's `usr/bin/x` resolves as `/usr/bin/x`); the mount-ns check does not detect a chroot. (Netlink half addressed above.)
 - **Fix:** deny `lsm/userns_create`, `path_chroot`, `sb_pivotroot`, `sb_mount` for watched pids (ns-side, pending); netlink restriction landed in `socket_create` with the raw deny scoped to the IP families. See `bpf/net.bpf.c`, `bpf/guard.bpf.c`.
 - **Verify:** `unshare -r` + chroot exec of a jailed payload → gated (pending); `socket(AF_NETLINK, {SOCK_DGRAM,SOCK_RAW}, NETLINK_NETFILTER)` → deny ✔, `NETLINK_ROUTE` → allow ✔, `socket(AF_INET, SOCK_RAW, …)` → deny ✔. `TESTPLAN.md#userns`.
 
-### H5 ☐ exec gate is soft; trust is kind-agnostic
-- **Finding:** anything under `/usr/bin`, `/bin`, etc. is exec-trusted, so interpreters (`python`, `bash`) and `ld-linux … payload` always run; there is no `mmap_file`/`mprotect` hook, so read-then-`mmap(PROT_EXEC)` loads code. `trust_paths` is checked before the kind, so an exec-trusted path that the agent can also write is replaceable.
-- **Fix:** per-kind trust sets (exec/open/connect separated); bind exec approvals to `(dev, ino, mtime)` or a content hash (A1); optional `mmap_file` applying exec policy to `PROT_EXEC`. Document plainly that enforcement rests on effects (connect/write), not exec alone.
-- **Verify:** `ld-linux.so <payload>` under lite mode → payload gated on its effects; replace an exec-trusted writable path → new inode denied. `TESTPLAN.md#exec-soft`.
+### H5 ☐ exec gate is soft; allow is kind-agnostic
+- **Finding:** anything under `/usr/bin`, `/bin`, etc. is exec-allowed, so interpreters (`python`, `bash`) and `ld-linux … payload` always run; there is no `mmap_file`/`mprotect` hook, so read-then-`mmap(PROT_EXEC)` loads code. `verdict_by_id` is checked before the kind, so an exec-allowed path that the agent can also write is replaceable.
+- **Fix:** per-kind allow sets (exec/open/connect separated); bind exec approvals to `(dev, ino, mtime)` or a content hash (A1); optional `mmap_file` applying exec policy to `PROT_EXEC`. Document plainly that enforcement rests on effects (connect/write), not exec alone.
+- **Verify:** `ld-linux.so <payload>` under lite mode → payload gated on its effects; replace an exec-allowed writable path → new inode denied. `TESTPLAN.md#exec-soft`.
 
 ---
 

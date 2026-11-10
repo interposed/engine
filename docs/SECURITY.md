@@ -3,11 +3,16 @@
 ## What it defends
 
 A **watched process tree** — typically an autonomous agent running with a normal
-user's privileges — is prevented from execing untrusted binaries, writing or
-deleting protected files, reaching denied network destinations, and from
+user's privileges — is prevented from execing unknown or denied binaries, writing
+or deleting protected files, reaching denied network destinations, and from
 disabling the enforcer (killing it, ptracing it, detaching its BPF programs).
 Identity is `(device, inode)`, so a rename, hardlink, bind-mount, or symlink swap
-cannot re-point a trusted decision at a different file.
+cannot re-point an allow or deny decision at a different file.
+
+The policy has three actions — **allow**, **deny**, **quarantine**. A binary in
+the allow list runs, one in the deny list is blocked, and anything in neither is
+**quarantined**: blocked fail-closed and held, pending resolution. Only the
+unknown is held; allow and deny are applied without a prompt.
 
 ## What it does not defend (stated plainly)
 
@@ -39,12 +44,13 @@ and path state). No kernel enforcer avoids this. "Needs root" splits three ways:
 The reservation "I don't want to give a security tool root" is reasonable, but
 what is granted is the capability to attach a kernel hook — the entire point of a
 kernel enforcer. The core treats its own privilege as part of the threat model
-rather than a trusted given.
+rather than a given.
 
 ## Posture
 
 - **Fail-closed by default.** Unreadable policy → refuse to run. Unresolvable
-  path → deny. Mutating "ask" with no approver → deny. Unconfigured map → deny.
+  path → deny. An action not in allow or deny → quarantine (blocked, held).
+  Unconfigured map → deny.
 - **OBSERVE** records a policy deny as a would-deny and allows it through, for
   rollout. Integrity denials (self-protection, deny, path-unresolvable)
   stay hard in either posture.

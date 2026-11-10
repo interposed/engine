@@ -10,12 +10,13 @@ in behind those interfaces. That is what lets you run the enforcer alone, the
 enforcer with identity, or the full three-piece stack.
 
 > **Status: pre-release, not yet public-ready.** The enforcer is being extracted
-> and hardened from a production daemon. A red-team pass found gaps that must be
-> closed with kernel regression tests before the first tagged release — they are
-> tracked openly in [`docs/HARDENING.md`](docs/HARDENING.md) and
-> [`docs/TESTPLAN.md`](docs/TESTPLAN.md). The Go decision logic is tested and
-> green; the BPF programs in [`bpf/`](bpf/) are reviewed source that still needs
-> the Linux compile + verifier + VM-matrix pass. Do not deploy this yet.
+> and hardened from a production daemon. The BPF programs in [`bpf/`](bpf/) are
+> built, loaded, and **behaviorally proven on live kernels** — a 22-case suite
+> passes on Linux 6.12 and 7.0 — and `interposed run` enforces a policy on a real
+> kernel end to end. Before the first tagged release: widen the kernel matrix
+> (6.1 / 6.6 LTS) and close the open items tracked in
+> [`docs/HARDENING.md`](docs/HARDENING.md) and
+> [`docs/TESTPLAN.md`](docs/TESTPLAN.md). Do not deploy this yet.
 
 ## The four seams
 
@@ -24,7 +25,7 @@ enforcer with identity, or the full three-piece stack.
 | `PolicySource` | what are the rules? | a YAML file (default); a signed roster (platform) |
 | `AuditSink` | where do events go? | OCSF JSON to stdout (default); a signed SIEM stream (platform) |
 | `IdentityResolver` | who is acting? | aauth-go (AAuth agent identity) |
-| `ApprovalGate` | may this mutating action proceed? | a hardware human-approval gate |
+| `ApprovalGate` | resolve a quarantined item | a hardware human-approval gate |
 
 The core depends only on the interfaces; the reference implementations are
 separable modules. See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
@@ -56,8 +57,45 @@ why `duo` is enforcer + identity and the gate first appears at `trio`.
   programs requires `CAP_BPF` + `CAP_SYS_ADMIN` and a one-time boot flag
   (`lsm=...,bpf`). The daemon runs capability-bounded and defends itself against
   its own root. See [`docs/SECURITY.md`](docs/SECURITY.md).
-- **Default is fail-closed.** An unreadable policy, an unresolvable path, a
-  mutating action with no approver: deny.
+- **Default is fail-closed.** An unreadable policy or an unresolvable path: deny.
+  Anything not in the allow or deny list: quarantine — blocked and held, never
+  allowed through by default.
+
+## Run a policy
+
+The core is runnable standalone — put a policy on a machine and enforce it:
+
+```
+interposed run <policy.yaml> -- <command> [args...]   # enforce on a command + its descendants
+interposed run --pid <pid> <policy.yaml>              # enforce on an existing process tree
+```
+
+It loads the policy, attaches the BPF-LSM floor, watches the process tree, and
+streams audit (OCSF JSON on stdout; the run log on stderr). Needs root on a
+BPF-LSM kernel; machine-level (no per-agent identity — that arrives with the
+`IdentityResolver` seam).
+
+**Three policy actions — `allow` / `deny` / `quarantine`:**
+
+- **allow** — the binary runs. No prompt.
+- **deny** — the binary is blocked. No prompt.
+- **quarantine** — anything *not* in the allow or deny list: blocked fail-closed
+  and recorded, **held pending resolution**. Only the unknown is held.
+
+Resolving a quarantined item is a **separate layer, not in the open core**: an
+actor resolves it with allow / deny / escalate. Allow and deny mutate the policy
+when the actor is authorized to write it (one-time otherwise); escalate delegates
+to *another* decision-maker and never mutates policy. That layer rides the
+identity plane (aauth delegation); the core carries the enforcement floor, the
+quarantine state, and the audit records that layer consumes.
+
+Inspect a policy without privilege (any OS):
+
+```
+interposed policy validate <policy.yaml>
+interposed policy show     <policy.yaml>
+interposed policy compile  <policy.yaml>
+```
 
 ## Build and test
 

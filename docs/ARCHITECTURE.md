@@ -6,9 +6,9 @@
                          ┌─────────────────────────────────────┐
          PolicySource ──▶│                                     │──▶ AuditSink
                          │         enforcer (BPF-LSM)          │
-     IdentityResolver ──▶│   classify · gate · apply · emit    │
+     IdentityResolver ──▶│   classify · apply · emit           │
                          │                                     │
-        ApprovalGate ◀──▶│   (consulted on "ask" mutations)    │
+        ApprovalGate ◀──▶│   (resolution of quarantined items) │
                          └─────────────────────────────────────┘
 ```
 
@@ -29,18 +29,26 @@ not know any of that exists.
 
 ## How one action is decided
 
+The policy has three actions: **allow**, **deny**, **quarantine**.
+
 1. The kernel hook fires (exec / open-for-write / connect / a mutation).
 2. The enforcer reads the actor's `(dev, ino)` and pid, and the target.
 3. It consults policy (compiled into BPF maps from the `PolicySource`):
-   allow → return; deny → block + emit; ask → step 4.
-4. For a mutating "ask", the userspace side resolves the actor via
-   `IdentityResolver` (pid + optional AAuth token → `Principal`) and calls
-   `ApprovalGate.Decide`. The result is written back as a `PreAuth` the kernel
-   path consults. No approver, or timeout → deny (fail-closed).
-5. Every step emits to the `AuditSink`.
+   allow → return; deny → block + emit; **anything not in allow or deny →
+   quarantine**: blocked fail-closed and emitted, held pending resolution.
+4. Every step emits to the `AuditSink` with its disposition
+   (allow / deny / quarantine / observe).
+
+Resolving a quarantined item is a **separate layer, not in the open core**. An
+actor (a human or, later, an agent) resolves it with allow / deny / escalate:
+allow and deny mutate the policy when the actor is authorized to write it (a
+one-time decision otherwise); escalate delegates it to **another** decision-maker
+and never mutates policy. That layer resolves the actor via `IdentityResolver`
+and routes through `ApprovalGate`; it rides the identity plane (aauth delegation)
+and consumes the quarantine records the core emits.
 
 The split matters: the kernel never knows about humans or orgs; it knows pids,
-inodes, addresses, and a `PreAuth` table. Consent reaches it only as data.
+inodes, addresses, and a `PreAuth` table. A resolution reaches it only as data.
 
 ## Why identity is a seam, not a pid
 
