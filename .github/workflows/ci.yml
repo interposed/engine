@@ -1,0 +1,50 @@
+# CI for interposed/core. Local scaffold (not pushed). The kernel-matrix and
+# signed-release jobs are placeholders to fill when the repo goes public (A4).
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  logic:
+    name: build + logic tests (any OS)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+      - run: GOWORK=off go build ./...
+      - run: GOWORK=off go vet ./...
+      - run: GOWORK=off go test ./...
+
+  claims:
+    name: claim-to-evidence gate (A4)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # TODO: fail if a README claim has no linked test id in docs/TESTPLAN.md or
+      # a green logic test (mirror the peer's readme_claims check). See
+      # docs/HARDENING.md "Claim -> evidence".
+      - run: echo "claim-to-evidence gate not yet wired - see HARDENING.md"
+
+  kernel-matrix:
+    name: BPF compile + verifier + regressions (Linux VM matrix)
+    runs-on: ubuntu-latest
+    # TODO: lvh / vmtest across kernels 6.1, 6.6, 6.12 with lsm=bpf; build bpf/,
+    # load the enforcer, run `make test-integration` (docs/TESTPLAN.md). This job
+    # must be green before the first public tag (red-team gate, C1/C2/C3).
+    if: false
+    steps:
+      - run: echo "kernel matrix placeholder"
+
+  release:
+    name: signed release (SLSA + SBOM + cosign)
+    runs-on: ubuntu-latest
+    if: false # TODO: on tag, build, cosign keyless sign, SLSA provenance, SBOM.
+    steps:
+      - run: echo "release placeholder"

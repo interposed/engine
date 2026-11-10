@@ -1,0 +1,126 @@
+//go:build unix
+
+// Package compile turns a policy.Policy into the concrete entries the kernel
+// backend programs into its BPF maps: inode-keyed exec/quarantine trust, and the
+// structured egress rules the loader resolves. It is the bridge between the
+// portable policy model and the maps in bpf/common.bpf.h.
+//
+// Path-to-inode resolution (A1) is a filesystem stat and works on any unix,
+// including the darwin dev machine, so this bridge is unit-tested without a
+// kernel. Egress host and CIDR rules are NOT resolved here: a host needs DNS and
+// a CIDR needs an LPM trie, both of which belong at load/runtime, so they pass
+// through as structured rules for the loader.
+package compile
+
+import (
+	"fmt"
+	"os"
+	"syscall"
+
+	"github.com/interposed/core/enforcer"
+	"github.com/interposed/core/policy"
+)
+
+// Verdict bits mirror enum id_verdict in bpf/common.bpf.h.
+const (
+	TrustExec  uint32 = 1 << 0
+	TrustOpen  uint32 = 1 << 1
+	Quarantine uint32 = 1 << 2
+)
+
+// MapEntries is the compiled, loadable form of a policy.
+type MapEntries struct {
+	// TrustByID is the trust_by_id map: inode identity -> verdict bitmask.
+	TrustByID map[enforcer.FileID]uint32
+	// EgressRules are the host/CIDR/port rules for the loader to resolve and
+	// program (DNS for hosts, an LPM trie for CIDRs). Order is preserved;
+	// denies are first so the loader can keep deny-before-allow.
+	EgressRules []policy.EgressRule
+	// DefaultEgress is 1 (allow) or 2 (deny), matching default_egress[0].
+	DefaultEgress uint8
+	// Observe is true when posture is OBSERVE.
+	Observe bool
+	// Unresolved lists exec rule paths that could not be stat'd (missing file).
+	// They are reported, not silently dropped, so a typo in a profile is loud.
+	Unresolved []string
+}
+
+// Resolver maps a path to its filesystem identity. StatResolver is the default.
+type Resolver func(path string) (enforcer.FileID, error)
+
+// StatResolver reads (dev, ino) for a path. A path with no stable identity (it
+// does not exist, or has nlink 0) returns a zero FileID and no error, so the
+// caller can decide (exec of such a path is denied per A1).
+func StatResolver(path string) (enforcer.FileID, error) {
+	var st syscall.Stat_t
+	if err := syscall.Stat(path, &st); err != nil {
+		if os.IsNotExist(err) {
+			return enforcer.FileID{}, nil
+		}
+		return enforcer.FileID{}, err
+	}
+	if st.Nlink == 0 {
+		return enforcer.FileID{}, nil
+	}
+	return enforcer.FileID{Dev: uint64(st.Dev), Ino: uint64(st.Ino)}, nil
+}
+
+// Compile resolves a policy into map entries using resolve (StatResolver when
+// nil). Exec rules with a path are resolved to an inode trust entry; exec rules
+// that already carry an inode are used directly. Allow -> TrustExec; Deny on a
+// path is recorded as Quarantine of that inode (deny-by-identity); Ask is left
+// to the runtime gate and produces no static entry.
+func Compile(p *policy.Policy, resolve Resolver) (*MapEntries, error) {
+	if p == nil {
+		return nil, fmt.Errorf("compile: nil policy")
+	}
+	if resolve == nil {
+		resolve = StatResolver
+	}
+	me := &MapEntries{TrustByID: map[enforcer.FileID]uint32{}}
+	me.Observe = p.Posture == policy.Observe
+	if p.Defaults.Egress == policy.Allow {
+		me.DefaultEgress = 1
+	} else {
+		me.DefaultEgress = 2
+	}
+
+	for _, r := range p.Exec {
+		var id enforcer.FileID
+		switch {
+		case r.Dev != 0 || r.Ino != 0:
+			id = enforcer.FileID{Dev: r.Dev, Ino: r.Ino}
+		case r.Path != "":
+			got, err := resolve(r.Path)
+			if err != nil {
+				return nil, fmt.Errorf("compile: stat %s: %w", r.Path, err)
+			}
+			if got.Zero() {
+				me.Unresolved = append(me.Unresolved, r.Path)
+				continue
+			}
+			id = got
+		default:
+			continue
+		}
+		switch r.Action {
+		case policy.Allow:
+			me.TrustByID[id] |= TrustExec
+		case policy.Deny:
+			me.TrustByID[id] |= Quarantine
+		}
+	}
+
+	// Egress: denies first, then the rest, so the loader programs a floor.
+	for _, r := range p.Egress {
+		if r.Action == policy.Deny {
+			me.EgressRules = append(me.EgressRules, r)
+		}
+	}
+	for _, r := range p.Egress {
+		if r.Action != policy.Deny {
+			me.EgressRules = append(me.EgressRules, r)
+		}
+	}
+	return me, nil
+}
