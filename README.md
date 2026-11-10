@@ -64,12 +64,21 @@ why `duo` is enforcer + identity and the gate first appears at `trio`.
 ```
 GOWORK=off go build ./...
 GOWORK=off go test ./...          # logic layer, runs anywhere
+
+make bpf                          # compile the BPF objects (Linux, clang + bpftool)
+sudo make test-integration        # kernel layer: load, attach, run the regressions
 ```
 
-The kernel layer needs a Linux VM with BPF-LSM; see `docs/TESTPLAN.md`.
+The logic layer runs anywhere. The BPF build and the kernel regression layer
+need a Linux box with BPF-LSM enabled (`lsm=...,bpf`, kernel 6.1+); see
+`docs/TESTPLAN.md`. The loader (`loader/`) loads the verifier-checked objects,
+shares the common maps across them, attaches every LSM hook and BTF tracepoint,
+and exposes the result as an `enforcer.Enforcer`.
 
 ## License
 
-The BPF objects are **GPL-2.0** (required: BPF-LSM and the kernel helpers used
-are GPL-only). The Go userspace is **Apache-2.0**. This split is a decision
-pending owner sign-off — see [`docs/DECISIONS.md`](docs/DECISIONS.md).
+The BPF objects (`bpf/`) are **GPL-2.0** — required, because BPF-LSM and the
+kernel helpers they use (`bpf_d_path`, CO-RE reads of kernel structs) are
+GPL-only. The Go userspace is **Apache-2.0**, so a separate private daemon can
+link it. See [`LICENSE`](LICENSE) (Apache-2.0) and [`bpf/LICENSE`](bpf/LICENSE)
+(GPL-2.0); the BPF sources carry an SPDX `GPL-2.0` identifier.

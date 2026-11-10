@@ -23,12 +23,18 @@ are written and marked, not yet executed.
 | `policy.TestShippedProfilesValid` | every shipped profile loads + validates |
 | `compose.TestTiers` / `TestCoreIsFailClosed` / `TestValidateCatchesNil` | composition states + fail-closed default |
 
-## Kernel layer (to run on the VM matrix)
+## Kernel layer (the VM matrix)
 
 Each test launches a watched workload, performs the exploit, and asserts the
 verdict. The harness lives under `test/integration` (build tag `linux &&
-integration`, so the Mac build skips it). The IDs are referenced from
-`HARDENING.md`.
+integration`, so the Mac build skips it) and drives the real `loader/` against a
+live kernel. The IDs are referenced from `HARDENING.md`.
+
+**Status (2026-11-10):** green on **Linux 6.12.107 (Debian 13)** and **Linux
+7.0.0-27 (Ubuntu 26.04)** — 19 behavioral cases pass, io_uring skipped. Full
+results, the three defects this layer caught, and the remaining gaps are in
+[`TESTMATRIX.md`](TESTMATRIX.md). The gate below still holds: the matrix is two
+kernels, not yet the full 6.1+ spread.
 
 ### #long-path (C1)
 Build a directory tree whose absolute path is ≥ 300 bytes. Copy a payload in and

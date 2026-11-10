@@ -62,7 +62,10 @@ func StatResolver(path string) (enforcer.FileID, error) {
 	if st.Nlink == 0 {
 		return enforcer.FileID{}, nil
 	}
-	return enforcer.FileID{Dev: uint64(st.Dev), Ino: uint64(st.Ino)}, nil
+	// st.Dev from stat(2) is in new_encode_dev form; the BPF programs key on the
+	// raw kernel dev_t read from inode->i_sb->s_dev (MKDEV form). Convert, or the
+	// inode trust/quarantine keys never match. See kernelDev.
+	return enforcer.FileID{Dev: kernelDev(uint64(st.Dev)), Ino: uint64(st.Ino)}, nil
 }
 
 // Compile resolves a policy into map entries using resolve (StatResolver when

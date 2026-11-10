@@ -11,3 +11,6 @@ vmlinux.h
 # editor / OS
 .DS_Store
 *.swp
+
+# internal decision notes - never published
+/docs/DECISIONS.md

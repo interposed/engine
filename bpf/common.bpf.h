@@ -33,12 +33,16 @@ struct file_id {
 	__u64 ino; /* i_ino */
 };
 
-/* verdict stored in the identity maps: what this file is trusted/forbidden to do */
+/* verdict stored in the identity maps: a BITMASK (not an enumeration of distinct
+ * states), so the values MUST be independent bits. They mirror the Go side in
+ * compile.go (TrustExec/TrustOpen/Quarantine = 1<<0/1<<1/1<<2) and the loader;
+ * a plain 0,1,2,3 enumeration silently breaks the `& ID_QUARANTINE` test
+ * (3 overlaps the trust bits) - caught by the kernel-layer tests. */
 enum id_verdict {
-	ID_NONE = 0,
-	ID_TRUST_EXEC = 1, /* may be exec'd */
-	ID_TRUST_OPEN = 2, /* may be opened */
-	ID_QUARANTINE = 3, /* never exec, never open, never be a rename/link target */
+	ID_NONE       = 0,
+	ID_TRUST_EXEC = 1 << 0, /* may be exec'd */
+	ID_TRUST_OPEN = 1 << 1, /* may be opened */
+	ID_QUARANTINE = 1 << 2, /* never exec, never open, never be a rename/link target */
 };
 
 /* trust_by_id / quarantine_by_id: identity-keyed decision maps. Per-kind trust
@@ -106,10 +110,17 @@ static __always_inline __u8 observe_on(void)
 	return m && *m == 1;
 }
 
-/* lsm_ret threads the prior LSM verdict: never override an existing deny. */
+/* lsm_ret threads the prior LSM verdict: never override an existing deny. It is
+ * called only when ret != 0 (another hook already denied), so it returns a
+ * constant in-range deny rather than the raw ctx ret. Returning the ctx ret
+ * directly is an unbounded scalar at program exit that the stricter verifier on
+ * newer kernels rejects (observed: 7.0 rejects, 6.12 accepts; a register-level
+ * clamp did not survive the compiler's sign-extension). A constant passes on
+ * every kernel, and the exact prior errno (EACCES vs EPERM) is not
+ * security-relevant: the deny is preserved either way. */
 static __always_inline int lsm_ret(int ret)
 {
-	return ret;
+	return ret ? -EPERM : 0;
 }
 
 /* emit pushes one event; best-effort (drops under flood, which is the safe

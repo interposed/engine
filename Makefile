@@ -2,13 +2,16 @@
 # The Go logic layer runs anywhere. The BPF build and the kernel integration
 # layer need Linux with clang/libbpf and a BPF-LSM kernel.
 
-GO      ?= GOWORK=off go
-CLANG   ?= clang
-ARCH    ?= $(shell uname -m | sed 's/x86_64/x86/;s/aarch64/arm64/')
-BPF_SRC := $(wildcard bpf/*.bpf.c)
-BPF_OBJ := $(BPF_SRC:.c=.o)
+GO       ?= GOWORK=off go
+CLANG    ?= clang
+ARCH     ?= $(shell uname -m | sed 's/x86_64/x86/;s/aarch64/arm64/')
+BPF_SRC  := $(wildcard bpf/*.bpf.c)
+# Objects are emitted into the loader package so //go:embed can pick them up.
+OBJ_DIR  := loader/objs
+BPF_OBJ  := $(patsubst bpf/%.bpf.c,$(OBJ_DIR)/%.bpf.o,$(BPF_SRC))
+BPF_CFLAGS ?= -O2 -g -Wall -Werror -target bpf -D__TARGET_ARCH_$(ARCH) -Ibpf
 
-.PHONY: all build test vet fmt bpf test-integration clean
+.PHONY: all build test vet fmt bpf vmlinux test-integration clean
 
 all: build test
 
@@ -24,15 +27,23 @@ vet:
 fmt:
 	$(GO) fmt ./...
 
-# BPF objects (Linux only). Requires vmlinux.h in bpf/ (bpftool btf dump).
+# vmlinux.h - the CO-RE type source, dumped from the running kernel's BTF.
+bpf/vmlinux.h:
+	bpftool btf dump file /sys/kernel/btf/vmlinux format c > $@
+
+# BPF objects (Linux only), built into the loader's embed dir.
 bpf: $(BPF_OBJ)
 
-bpf/%.bpf.o: bpf/%.bpf.c bpf/common.bpf.h
-	$(CLANG) -O2 -g -target bpf -D__TARGET_ARCH_$(ARCH) -Ibpf -c $< -o $@
+$(OBJ_DIR)/%.bpf.o: bpf/%.bpf.c bpf/common.bpf.h bpf/vmlinux.h | $(OBJ_DIR)
+	$(CLANG) $(BPF_CFLAGS) -c $< -o $@
+
+$(OBJ_DIR):
+	mkdir -p $(OBJ_DIR)
 
 # Kernel regression layer (Linux + BPF-LSM + loaded enforcer; see docs/TESTPLAN.md).
-test-integration:
-	$(GO) test -tags 'linux integration' ./test/...
+# Builds the objects first so the loader can embed and attach them. Needs root.
+test-integration: bpf
+	$(GO) test -tags 'integration' -v ./test/...
 
 clean:
-	rm -f bpf/*.bpf.o
+	rm -f $(OBJ_DIR)/*.bpf.o bpf/vmlinux.h
