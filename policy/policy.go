@@ -4,8 +4,7 @@
 // these rules into its maps; the no-op backend and the unit tests use the same
 // Decide methods directly.
 //
-// Config format is YAML (the stack's existing choice; the comparable
-// open-source peer uses TOML). Keep it small and auditable: a reviewer should
+// Config format is YAML (the stack's existing choice). Keep it small and auditable: a reviewer should
 // be able to read a policy file and know exactly what an agent may do.
 package policy
 

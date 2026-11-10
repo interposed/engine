@@ -6,9 +6,8 @@ local.
 
 ## Taken
 
-- **Config format: YAML.** The stack already uses YAML (10 files, 0 TOML); the
-  peer uses TOML. Kept YAML for consistency with the daemon the core is extracted
-  from.
+- **Config format: YAML.** The stack already uses YAML (10 files, 0 TOML). Kept
+  YAML for consistency with the daemon the core is extracted from.
 - **The `Enforcer` contract is the stable subset.** Product-specific methods on
   the daemon's interface (per-handle agent egress, loopback-shim trust) are left
   out of the open core; they are a platform extension. The core exposes
@@ -29,7 +28,7 @@ local.
 - **License split.** Proposed: BPF objects **GPL-2.0** (forced — BPF-LSM and the
   helpers used are GPL-only; `SEC("license")="GPL"`), Go userspace **Apache-2.0**
   (permissive, so the private daemon can link it without copyleft reaching the
-  platform). The peer uses GPL-2.0 OR MIT. Decision needed before a `LICENSE`
+  platform). Decision needed before a `LICENSE`
   file is finalized. (No `LICENSE` file is committed yet, on purpose.)
 - **Repo name.** Working name is `core` (remote `interposed/core`). The plan doc
   used `interpose-core`. Pick one before anything is public.

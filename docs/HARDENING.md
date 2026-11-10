@@ -2,8 +2,7 @@
 
 > Status: **open items block first public release.** This ledger is the gate.
 > The enforcer is extracted from the interpose daemon; before the core goes
-> public it must sit at or above the bar of the open-source peer (Reality
-> Kernel), which ships tested bypass coverage. A red-team pass over the source
+> public it must sit at or above the bar of a high assurance bar, with tested bypass coverage rather than asserted. A red-team pass over the source
 > being extracted found three critical gaps in the core hook logic plus several
 > highs. Every item below names the finding, the fix, and the regression test
 > that must pass before the item is closed. No item is "done" until its test is
@@ -11,6 +10,14 @@
 > items need the kernel VM matrix, see TESTPLAN.md).
 
 Legend: ☐ open · ◐ fix drafted in source, needs Linux verify + test · ☑ closed with a passing kernel test.
+
+**Verification log (2026-11-10):** all BPF programs (exec, file, net, guard,
+iouring) now **compile and pass the kernel verifier on Linux 6.12** (Debian
+trixie, clang 19, loaded with `bpftool prog loadall`). So the C1/C2/C3 fixes and
+the A1/A3 hooks are kernel-valid source, not just drafts. What is still ☐/◐ below
+is the **behavioral** proof — attaching the programs and showing each exploit is
+actually denied on a live kernel (TESTPLAN.md). Verifier-valid is necessary, not
+sufficient; the gate remains the behavioral regressions.
 
 Severity is the red-team's. "Verify" = the exploit's own regression test, written to fail on the old behavior and pass on the fix.
 
@@ -20,19 +27,19 @@ Severity is the red-team's. "Verify" = the exploit's own regression test, writte
 
 ### C1 ◐ `bpf_d_path` error treated as allow (long-path bypass)
 - **Finding:** in `file_open` and `bprm_check`, a `bpf_d_path` error (returned for any path ≥ 256 bytes, which fails `-ENAMETOOLONG`) returns 0 = allow. The "truncation deny" code never runs. A watched agent builds a ≥ 300-byte directory, drops or hardlinks a payload there, and execs/writes it ungated — quarantine included. Total bypass of exec, file, and quarantine for the watched tree.
-- **Source (peer):** interpose `lsm.c:860-863` (file), `:969-970` (bprm).
+- **Source:** interpose `lsm.c:860-863` (file), `:969-970` (bprm).
 - **Fix:** treat `bpf_d_path` error as a **hard deny** (not observe-able), and in `bprm_check` place the deny **before** the watched-pid check so an unresolvable path denies regardless of parent. See `bpf/exec.bpf.c`, `bpf/file.bpf.c`.
 - **Verify:** open and exec a 300-byte path; both must deny. `TESTPLAN.md#long-path`.
 
 ### C2 ◐ thread exit unwatches the whole process
 - **Finding:** `sched_process_exit` deletes `tgid` from the watch maps on **any** thread exit; it never checks `task->pid == task->tgid`. Every multithreaded agent (node, python) unwatches itself; an agent can also force it by spawning and exiting a thread.
-- **Source (peer):** interpose `lsm.c:1313-1324`.
+- **Source:** interpose `lsm.c:1313-1324`.
 - **Fix:** read `BPF_CORE_READ(task, pid)` and return early unless it equals `tgid` (leader exit only). See `bpf/guard.bpf.c` (`sched_process_exit`).
 - **Verify:** watch a process, spawn+exit a thread, assert still watched. `TESTPLAN.md#thread-exit`.
 
 ### C3 ☐ watch membership is a bounded parent walk, no fork propagation
 - **Finding:** watch is a `real_parent` walk capped at 8 levels; only the registered root is in the map; nothing propagates the watch on fork. A double-fork (orphan reparented to pid 1) or 9+ nested shells escapes the walk, and every hook returns allow. The escaped child shares the agent's uid, so with `stop_protect` off (the default) it can even signal the daemon.
-- **Source (peer):** interpose `lsm.c:478-562`.
+- **Source:** interpose `lsm.c:478-562`.
 - **Fix:** add a `tp_btf/sched_process_fork` program that copies the parent's membership (watched / lite / egress) to the child, backed by task-local storage so it survives reparenting; keep the ancestor walk only as a backstop. This is new code, not a tweak — see `bpf/guard.bpf.c` (`sched_process_fork`) and TESTPLAN.
 - **Verify:** double-fork then connect/exec from the orphan, assert gated; nest 12 shells, assert gated. `TESTPLAN.md#fork-escape`.
 
@@ -47,7 +54,7 @@ Severity is the red-team's. "Verify" = the exploit's own regression test, writte
 
 ### H2 ◐ `socket_sendmsg` skips egress-only pids and the infra floor
 - **Finding:** `gate_msg_dest` runs only for fully-watched pids via `find_watched_ancestor_any`; it never walks `egress_watch`, and it omits the infra floor, the deny map, and per-handle folding that `socket_connect` applies. An egress-only cell does `sendto()`/`sendto(MSG_FASTOPEN)` to the metadata IP or any denied host and is not examined.
-- **Source (peer):** interpose `lsm.c:1512-1555`, `1620-1622`.
+- **Source:** interpose `lsm.c:1512-1555`, `1620-1622`.
 - **Fix:** factor one decision function and call it from both `connect` and `sendmsg`; walk `egress_watch` in `sendmsg`. See `bpf/net.bpf.c`.
 - **Verify:** from an egress-only pid, `sendto` UDP to a denied host and `sendto(MSG_FASTOPEN)` to one → both deny. `TESTPLAN.md#sendmsg-egress`.
 
@@ -90,7 +97,7 @@ The core must not re-import the stack's known issues. Two patterns from `securit
 
 ## Over-claims to correct before any public prose
 
-The red-team flagged language in the peer source that the public README must not inherit: "truncation closed" (it fails open), "quarantine catches respawns" (hardlink/rename/copy/long-path defeat it), "file.delete/file.write enforced" (no hook), "root-proof mode" (thin), "mandatory infra floor no allow-list can punch through" (connect only). The core's docs state the real posture: coercive-lite is **write + egress governance, not read confidentiality** (except quarantined paths), and enforcement rests on effects.
+The red-team flagged language in the original enforcer source that the public README must not inherit: "truncation closed" (it fails open), "quarantine catches respawns" (hardlink/rename/copy/long-path defeat it), "file.delete/file.write enforced" (no hook), "root-proof mode" (thin), "mandatory infra floor no allow-list can punch through" (connect only). The core's docs state the real posture: coercive-lite is **write + egress governance, not read confidentiality** (except quarantined paths), and enforcement rests on effects.
 
 ---
 

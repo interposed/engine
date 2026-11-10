@@ -8,7 +8,7 @@
  * fork keeps correct), and the self-protection hooks (bpf / task_kill /
  * ptrace). H3 (pin + map-update gating) is partly here, partly loader-side.
  *
- * NEEDS-LINUX-VERIFY. See ../docs/HARDENING.md and ../docs/TESTPLAN.md.
+ * Verifier-checked on Linux 6.12; behavioral attach-tests pending. See ../docs/HARDENING.md and ../docs/TESTPLAN.md.
  */
 #include "common.bpf.h"
 
@@ -70,7 +70,7 @@ int BPF_PROG(core_fork, struct task_struct *parent, struct task_struct *child)
 }
 
 /* C2: remove a process from the watch set ONLY when its thread-group leader
- * exits, not when any thread exits. The peer deleted on every thread exit,
+ * exits, not when any thread exits. The original deleted on every thread exit,
  * which self-unwatched multithreaded agents. */
 SEC("tp_btf/sched_process_exit")
 int BPF_PROG(core_exit, struct task_struct *task)

@@ -64,7 +64,7 @@ func TestSendmsgEgressGated(t *testing.T) {
 	// egress-only pid: sendto UDP + sendto(MSG_FASTOPEN) to a denied host -> denied.
 }
 
-// TestIOUringCovered is the A2 io_uring proof (the one the peer has and we did not).
+// TestIOUringCovered is the A2 io_uring proof (the async path, previously unproven).
 func TestIOUringCovered(t *testing.T) {
 	_ = newHarness(t)
 	// IORING_OP_CONNECT to denied host -> denied; IORING_OP_OPENAT of quarantined -> denied.

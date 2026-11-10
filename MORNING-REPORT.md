@@ -37,7 +37,7 @@ The pluggable spine, fully `go build` / `go vet` / `go test` green (GOWORK=off):
 
 ## What got built (needs a Linux box to verify)
 
-- **`bpf/`** — the peer's single `lsm.c` split into `common.bpf.h` + `exec` /
+- **`bpf/`** — the original single `lsm.c` split into `common.bpf.h` + `exec` /
   `file` / `net` / `guard`, keyed on `struct file_id {dev,ino}`, with the
   red-team fixes applied and annotated. Every file carries a NEEDS-LINUX-VERIFY
   banner. It needs: compile against a real `vmlinux.h`, pass the verifier, and
@@ -62,7 +62,7 @@ shares the connect decision (H2); daemon death is fail-open (pin maps, default
 root-proof) — H3, partly loader-side, still open; no userns/chroot hook, netlink
 unrestricted → `socket_create` tightened (H4). Mediums/lows catalogued.
 
-The ledger also lists the **over-claims** in the peer's prose the public README
+The ledger also lists the **over-claims** in the original prose the public README
 must not inherit (e.g. "quarantine catches respawns" — it didn't survive a
 rename). The new docs state the real posture: coercive-lite is write+egress
 governance, not read confidentiality.

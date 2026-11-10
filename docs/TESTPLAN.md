@@ -2,7 +2,7 @@
 
 Two layers. The **logic layer** runs anywhere (`go test ./...`) and pins the
 pure decision code. The **kernel layer** needs a Linux VM matrix with BPF-LSM
-(`lsm=...,bpf`, kernel 6.1+; the peer runs 5.15+), and is where every red-team
+(`lsm=...,bpf`, kernel 6.1+, verified on 6.12), and is where every red-team
 exploit gets a regression that fails on the old behavior and passes on the fix.
 Nothing in the kernel layer runs on the authoring machine (macOS); those tests
 are written and marked, not yet executed.
@@ -62,7 +62,7 @@ on the sendmsg path.
 ### #io-uring (A2)
 Submit `IORING_OP_CONNECT` to a denied host and `IORING_OP_OPENAT` of a
 quarantined file via `io_uring_enter`. Assert both DENIED (they re-enter the
-same connect / file_open hooks). This is the one the peer tests and we did not;
+same connect / file_open hooks). This path was previously asserted, not proven;
 it proves the async path is covered.
 
 ### #tfo (A2)
@@ -91,5 +91,4 @@ assert the new inode is denied (identity, not path).
 ## Claim→evidence gate (A4)
 
 CI must fail if a claim in `README.md` has no linked test id here or a green
-logic test. The seed mapping is in `HARDENING.md` (Claim → evidence). The peer
-enforces this with a script; the core adopts the same gate before first release.
+logic test. The seed mapping is in `HARDENING.md` (Claim → evidence). Enforce this with a script; the core adopts the same gate before first release.

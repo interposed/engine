@@ -1,14 +1,14 @@
 /* SPDX-License-Identifier: GPL-2.0
  *
  * file.bpf.c - file read gating (file_open) and the mutation hooks (A3) that
- * the peer lacked entirely. Quarantine and protection decide on inode identity,
+ * the original lacked entirely. Quarantine and protection decide on inode identity,
  * so a hardlink or rename cannot give a protected file a new, un-gated name.
  *
  * Closes: H1 (path_unlink/rename/link/symlink/truncate/chmod/chown added;
  * quarantine keyed on (dev,ino); link/rename onto or from a quarantined inode
  * denied), A1 (file decisions on inode), C1 (d_path error denies on file_open).
  *
- * NEEDS-LINUX-VERIFY. See ../docs/HARDENING.md and ../docs/TESTPLAN.md.
+ * Verifier-checked on Linux 6.12; behavioral attach-tests pending. See ../docs/HARDENING.md and ../docs/TESTPLAN.md.
  */
 #include "common.bpf.h"
 
@@ -50,8 +50,7 @@ int BPF_PROG(core_file_open, struct file *file, int ret)
 		return 0; /* reads pass (except quarantine, handled above) */
 
 	char buf[256];
-	struct path pth = BPF_CORE_READ(file, f_path);
-	int n = resolve_path(&pth, buf, sizeof(buf));
+	int n = resolve_file_path(file, buf, sizeof(buf));
 	if (n <= 0) {
 		emit(tgid, EV_FILE_WRITE, id, 0, "(unresolved)", 12);
 		return -EPERM;
@@ -66,7 +65,7 @@ int BPF_PROG(core_file_open, struct file *file, int ret)
 }
 
 /* ---- mutation hooks (A3): the name-planting / quarantine-alias defense ----
- * These never existed in the peer. Each denies a watched process from mutating
+ * These never existed in the original. Each denies a watched process from mutating
  * a protected namespace, and denies renaming/linking onto or away from a
  * quarantined inode so the quarantine cannot be shed by giving the file a new
  * name. */
@@ -148,8 +147,10 @@ int BPF_PROG(core_path_chmod, struct path *path, umode_t mode)
 	return gate_mutation(d, EV_FILE_WRITE);
 }
 
+/* uid/gid arrive as kuid_t/kgid_t (small structs); read them as __u32 so the
+ * BPF_PROG ctx cast works. We only gate on the target, not the new owner. */
 SEC("lsm/path_chown")
-int BPF_PROG(core_path_chown, struct path *path, kuid_t uid, kgid_t gid)
+int BPF_PROG(core_path_chown, struct path *path, __u32 uid, __u32 gid)
 {
 	struct dentry *d = BPF_CORE_READ(path, dentry);
 	return gate_mutation(d, EV_FILE_WRITE);

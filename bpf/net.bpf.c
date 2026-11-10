@@ -9,9 +9,10 @@
  * denies raw/packet families), M1 (AF_UNIX datagram sendto gated), L2
  * (v4-mapped IPv6 normalized before matching).
  *
- * NEEDS-LINUX-VERIFY. See ../docs/HARDENING.md and ../docs/TESTPLAN.md.
+ * Verifier-checked on Linux 6.12; behavioral attach-tests pending. See ../docs/HARDENING.md and ../docs/TESTPLAN.md.
  */
 #include "common.bpf.h"
+#include <bpf/bpf_endian.h>
 
 char LICENSE[] SEC("license") = "GPL";
 

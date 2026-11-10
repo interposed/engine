@@ -20,7 +20,7 @@ daemon consumes the core as a dependency without giving away what it sells.
 
 The rule: the core is the *mechanism*; the platform is the *policy source,
 identity authority, approval authority, and audit destination*, plus everything
-above the daemon. The peer open-sourced its enforcer and had nothing above it;
+above the daemon. An enforcer opened on its own has nothing above it to protect;
 our advantage is that we can open the floor and keep the platform, because the
 platform plugs into the same seams the open defaults do.
 

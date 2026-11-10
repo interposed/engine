@@ -7,7 +7,7 @@
  * (dev,ino), unlinked/memfd binaries denied), H5 seed (per-kind trust: an exec
  * trust bit, not a shared path trust).
  *
- * NEEDS-LINUX-VERIFY. See ../docs/HARDENING.md and ../docs/TESTPLAN.md.
+ * Verifier-checked on Linux 6.12; behavioral attach-tests pending. See ../docs/HARDENING.md and ../docs/TESTPLAN.md.
  */
 #include "common.bpf.h"
 
@@ -25,7 +25,10 @@ int BPF_PROG(core_bprm_check, struct linux_binprm *bprm, int ret)
 	if (ret != 0)
 		return lsm_ret(ret); /* respect a prior deny */
 
-	struct file *file = BPF_CORE_READ(bprm, file);
+	/* Direct (trusted) access, not BPF_CORE_READ: bpf_d_path below needs a
+	 * trusted file pointer, and vmlinux.h's preserve_access_index keeps the
+	 * direct load CO-RE-relocatable. */
+	struct file *file = bprm->file;
 	if (!file)
 		return -EPERM; /* no file to identify: deny */
 
@@ -36,8 +39,7 @@ int BPF_PROG(core_bprm_check, struct linux_binprm *bprm, int ret)
 	 * watched check so a quarantined binary cannot be laundered through a
 	 * long path by an unwatched parent. */
 	char buf[256];
-	struct path pth = BPF_CORE_READ(file, f_path);
-	int n = resolve_path(&pth, buf, sizeof(buf));
+	int n = resolve_file_path(file, buf, sizeof(buf));
 	if (n <= 0) {
 		/* unresolvable path: hard deny, record it. */
 		emit(bpf_get_current_pid_tgid() >> 32, EV_EXEC, id, 0, "(unresolved)", 12);

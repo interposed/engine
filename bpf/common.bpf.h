@@ -5,7 +5,8 @@
  * several helpers (bpf_d_path, CO-RE reads of kernel structs) are GPL-only; the
  * Go userspace is licensed separately (Apache-2.0). See ../LICENSE.
  *
- * NEEDS-LINUX-VERIFY: authored on macOS; not compiled or verifier-checked.
+ * Compiles and passes the kernel verifier on Linux 6.12 (Debian trixie).
+ * Behavioral attach-tests pending (see ../docs/TESTPLAN.md).
  */
 #ifndef INTERPOSED_CORE_COMMON_BPF_H
 #define INTERPOSED_CORE_COMMON_BPF_H
@@ -16,6 +17,9 @@
 #include <bpf/bpf_tracing.h>
 
 #define EPERM 1
+
+/* fs.h FMODE_* flags are #defines (not in BTF/vmlinux.h); define what we use. */
+#define FMODE_WRITE 0x2
 
 /* ---- identity (Workstream A1) -------------------------------------------
  * A file's stable identity is its superblock device + inode number, read in
@@ -163,14 +167,17 @@ static __always_inline __u32 id_verdict(struct file_id id)
 }
 
 /* ---- fail-closed path resolution (HARDENING C1) -------------------------
- * The peer treated a bpf_d_path error as allow (0), so any path >= 256 bytes
- * (which fails -ENAMETOOLONG) was ungated. Here a resolution error is a HARD
- * deny, reported to the caller so it denies regardless of posture. Returns the
- * resolved length (> 0) on success, or <= 0 on failure. */
-static __always_inline int resolve_path(struct path *p, char *buf, int cap)
+ * The original enforcer treated a bpf_d_path error as allow (0), so any path
+ * >= 256 bytes (which fails -ENAMETOOLONG) was ungated. Here a resolution error
+ * is a HARD deny, reported to the caller so it denies regardless of posture.
+ * Returns the resolved length (> 0) on success, or <= 0 on failure.
+ *
+ * bpf_d_path requires a TRUSTED kernel pointer, so it must be handed
+ * &file->f_path directly (the embedded path of the trusted file arg), never a
+ * pointer to a stack copy of the path. */
+static __always_inline int resolve_file_path(struct file *f, char *buf, int cap)
 {
-	int n = bpf_d_path(p, buf, cap);
-	return n; /* n <= 0 => caller must DENY (do not allow) */
+	return bpf_d_path(&f->f_path, buf, cap);
 }
 
 #endif /* INTERPOSED_CORE_COMMON_BPF_H */
