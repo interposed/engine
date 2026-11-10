@@ -156,7 +156,7 @@ func mustPort(s string) int {
 }
 
 // gated starts the helper (which stops itself), runs prep(pid) while it is
-// stopped (watch it, quarantine something, etc.), resumes it, and returns the
+// stopped (watch it, deny something, etc.), resumes it, and returns the
 // helper's exit code. Exit 42 = the action was blocked by enforcement.
 func (e *env) gated(t *testing.T, prep func(pid uint32), args ...string) int {
 	t.Helper()
@@ -224,7 +224,7 @@ func waitStopped(pid int, ws *syscall.WaitStatus) error {
 func (e *env) watch(pid uint32)       { _ = e.ld.Watch(pid) }
 func (e *env) watchEgress(pid uint32) { _ = e.ld.WatchEgress(pid) }
 
-// copyExec copies /bin/true into tmp as a fresh inode we can quarantine or trust
+// copyExec copies /bin/true into tmp as a fresh inode we can deny or trust
 // without touching any system binary.
 func (e *env) payload(t *testing.T, name string) string {
 	t.Helper()

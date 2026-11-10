@@ -12,23 +12,23 @@ import (
 // is no kernel gate) and so unit tests can drive the portable paths without a
 // kernel. It is NOT a security boundary: every action is allowed.
 type Noop struct {
-	mu        sync.Mutex
-	ch        chan<- *Event
-	preauths  []PreAuth
-	watched   map[uint32]bool
-	egress    map[uint32]bool
-	quarantld map[string]bool
-	observe   bool
-	stopProt  bool
-	closed    bool
+	mu       sync.Mutex
+	ch       chan<- *Event
+	preauths []PreAuth
+	watched  map[uint32]bool
+	egress   map[uint32]bool
+	denied   map[string]bool
+	observe  bool
+	stopProt bool
+	closed   bool
 }
 
 // NewNoop returns a ready Noop enforcer.
 func NewNoop() *Noop {
 	return &Noop{
-		watched:   map[uint32]bool{},
-		egress:    map[uint32]bool{},
-		quarantld: map[string]bool{},
+		watched: map[uint32]bool{},
+		egress:  map[uint32]bool{},
+		denied:  map[string]bool{},
 	}
 }
 
@@ -100,15 +100,15 @@ func (n *Noop) SetStopProtect(on bool) error {
 }
 func (n *Noop) Unlock(time.Duration) error { return nil }
 
-func (n *Noop) QuarantineBinary(path string) error {
+func (n *Noop) DenyBinary(path string) error {
 	n.mu.Lock()
-	n.quarantld[path] = true
+	n.denied[path] = true
 	n.mu.Unlock()
 	return nil
 }
-func (n *Noop) UnquarantineBinary(path string) error {
+func (n *Noop) UndenyBinary(path string) error {
 	n.mu.Lock()
-	delete(n.quarantld, path)
+	delete(n.denied, path)
 	n.mu.Unlock()
 	return nil
 }

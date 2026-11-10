@@ -1,14 +1,14 @@
 # agent-strict: a default-deny profile for an autonomous agent.
 # Egress is default-deny with a small allowlist; the cloud metadata address is
 # denied explicitly so no allowlist entry can ever shadow it. Exec defaults to
-# "ask" (routed to the approval gate when one is wired, denied otherwise).
+# "quarantine" (held pending approval when a gate is wired, denied otherwise).
 # File writes under sensitive trees are denied outright.
 version: 1
 name: agent-strict
 posture: enforce
 
 defaults:
-  exec: ask
+  exec: quarantine
   file_write: deny
   egress: deny
 
@@ -27,4 +27,4 @@ exec:
 file:
   - {action: deny, path: "/etc"}
   - {action: deny, path: "/root/.ssh"}
-  - {action: ask, path: "/home"}
+  - {action: quarantine, path: "/home"}

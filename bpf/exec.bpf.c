@@ -3,7 +3,7 @@
  * exec.bpf.c - exec gating at bprm_check_security, keyed on inode identity.
  *
  * Closes: C1 (long-path d_path error now denies, before the watched check so a
- * quarantined binary is refused regardless of parent), A1 (decision on
+ * denied binary is refused regardless of parent), A1 (decision on
  * (dev,ino), unlinked/memfd binaries denied), H5 seed (per-kind trust: an exec
  * trust bit, not a shared path trust).
  *
@@ -36,7 +36,7 @@ int BPF_PROG(core_bprm_check, struct linux_binprm *bprm, int ret)
 
 	/* C1: resolve the path for the audit label AND to fail closed. A d_path
 	 * error (path >= 256 bytes) must DENY, and the deny runs BEFORE the
-	 * watched check so a quarantined binary cannot be laundered through a
+	 * watched check so a denied binary cannot be laundered through a
 	 * long path by an unwatched parent. */
 	char buf[256];
 	int n = resolve_file_path(file, buf, sizeof(buf));
@@ -46,16 +46,16 @@ int BPF_PROG(core_bprm_check, struct linux_binprm *bprm, int ret)
 		return -EPERM;
 	}
 
-	/* Quarantine is global: any process, watched or not, is denied exec of a
-	 * quarantined inode. */
-	if (id_verdict(id) & ID_QUARANTINE) {
+	/* Deny is global: any process, watched or not, is denied exec of a
+	 * denied inode. */
+	if (id_verdict(id) & ID_DENIED) {
 		emit(bpf_get_current_pid_tgid() >> 32, EV_EXEC, id, 0, buf, n);
 		return -EPERM;
 	}
 
 	__u32 tgid = bpf_get_current_pid_tgid() >> 32;
 	if (!watched(tgid))
-		return 0; /* unwatched tree: only quarantine applies */
+		return 0; /* unwatched tree: only deny applies */
 
 	/* A1: an unlinked / memfd binary has no stable identity. Deny it for a
 	 * watched process regardless of posture - there is nothing to trust. */

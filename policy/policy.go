@@ -20,12 +20,12 @@ import (
 type Action string
 
 const (
-	Allow Action = "allow" // permit, no prompt
-	Deny  Action = "deny"  // refuse
-	Ask   Action = "ask"   // route to the ApprovalGate (mutating actions only)
+	Allow      Action = "allow"      // permit, no prompt
+	Deny       Action = "deny"       // refuse
+	Quarantine Action = "quarantine" // held pending approval (routed to the ApprovalGate); fail-closed while held
 )
 
-func (a Action) valid() bool { return a == Allow || a == Deny || a == Ask }
+func (a Action) valid() bool { return a == Allow || a == Deny || a == Quarantine }
 
 // Posture is the enforcement posture for policy denials.
 type Posture string
@@ -50,7 +50,7 @@ type Policy struct {
 }
 
 // Defaults are the fall-through verdicts when no rule matches. The safe values
-// are deny for egress and file writes and ask for exec; an empty Defaults block
+// are deny for egress and file writes and quarantine for exec; an empty Defaults block
 // is normalized to those by Normalize, never to allow.
 type Defaults struct {
 	Exec      Action `yaml:"exec" json:"exec"`
@@ -80,7 +80,7 @@ type ExecRule struct {
 }
 
 // FileRule marks a path subtree for protection. A protected path has its writes
-// and deletes gated (Action ask or deny); reads are not gated by this rule.
+// and deletes gated (Action quarantine or deny); reads are not gated by this rule.
 type FileRule struct {
 	Action Action `yaml:"action" json:"action"`
 	Path   string `yaml:"path" json:"path"`
@@ -96,7 +96,7 @@ func (p *Policy) Normalize() {
 		p.Posture = Enforce
 	}
 	if p.Defaults.Exec == "" {
-		p.Defaults.Exec = Ask
+		p.Defaults.Exec = Quarantine
 	}
 	if p.Defaults.FileWrite == "" {
 		p.Defaults.FileWrite = Deny

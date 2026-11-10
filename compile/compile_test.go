@@ -38,10 +38,10 @@ func TestCompileResolvesExecToInode(t *testing.T) {
 	if me.TrustByID[st]&TrustExec == 0 {
 		t.Errorf("tool not trusted-exec by inode; entries=%v", me.TrustByID)
 	}
-	// the banned file must be quarantined by inode.
+	// the banned file must be denied by inode.
 	bst := statFileID(t, banned)
-	if me.TrustByID[bst]&Quarantine == 0 {
-		t.Errorf("banned not quarantined by inode")
+	if me.TrustByID[bst]&Denied == 0 {
+		t.Errorf("banned not denied by inode")
 	}
 }
 

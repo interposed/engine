@@ -21,8 +21,8 @@ func TestNormalizeNeverAllows(t *testing.T) {
 	if p.Defaults.FileWrite != Deny {
 		t.Errorf("default file_write = %q, want deny", p.Defaults.FileWrite)
 	}
-	if p.Defaults.Exec != Ask {
-		t.Errorf("default exec = %q, want ask", p.Defaults.Exec)
+	if p.Defaults.Exec != Quarantine {
+		t.Errorf("default exec = %q, want quarantine", p.Defaults.Exec)
 	}
 }
 
@@ -149,7 +149,7 @@ version: 1
 name: agent-default
 posture: enforce
 defaults:
-  exec: ask
+  exec: quarantine
   egress: deny
 egress:
   - {action: allow, host: "*.anthropic.com", port: 443}

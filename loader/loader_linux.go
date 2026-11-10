@@ -4,7 +4,7 @@
 // common maps across the separately-compiled programs, attaches the LSM and
 // BTF-tracepoint hooks, and exposes the result as an enforcer.Enforcer. It is
 // the "attach eBPF easily" piece: New() returns a live, attached enforcer whose
-// maps can be driven immediately (Watch, QuarantineBinary, egress rules), and
+// maps can be driven immediately (Watch, DenyBinary, egress rules), and
 // Start() pumps the ring buffer of events to a channel.
 //
 // The programs are built as five independent objects (exec/file/net/guard/
@@ -39,9 +39,9 @@ import (
 
 // Verdict bits mirror enum id_verdict in bpf/common.bpf.h.
 const (
-	idTrustExec  uint32 = 1 << 0
-	idTrustOpen  uint32 = 1 << 1
-	idQuarantine uint32 = 1 << 2
+	idTrustExec uint32 = 1 << 0
+	idTrustOpen uint32 = 1 << 1
+	idDenied    uint32 = 1 << 2
 )
 
 // watch-set values mirror watched_pids values in bpf/common.bpf.h.
@@ -370,9 +370,9 @@ func (l *Loader) Unlock(time.Duration) error { return nil }
 // build adds a per-pid preauth map and consults it at the hook.
 func (l *Loader) PreAuthorize(enforcer.PreAuth) error { return nil }
 
-// ---- Enforcer: quarantine ------------------------------------------------
+// ---- Enforcer: deny ------------------------------------------------
 
-func (l *Loader) QuarantineBinary(path string) error {
+func (l *Loader) DenyBinary(path string) error {
 	id, err := statID(path)
 	if err != nil {
 		return err
@@ -380,10 +380,10 @@ func (l *Loader) QuarantineBinary(path string) error {
 	if id.Zero() {
 		return fmt.Errorf("loader: %s has no stable identity (unlinked/memfd)", path)
 	}
-	return l.orTrust(id, idQuarantine)
+	return l.orTrust(id, idDenied)
 }
 
-func (l *Loader) UnquarantineBinary(path string) error {
+func (l *Loader) UndenyBinary(path string) error {
 	id, err := statID(path)
 	if err != nil {
 		return err
@@ -391,7 +391,7 @@ func (l *Loader) UnquarantineBinary(path string) error {
 	if id.Zero() {
 		return nil
 	}
-	return l.clearTrust(fileID{Dev: id.Dev, Ino: id.Ino}, idQuarantine)
+	return l.clearTrust(fileID{Dev: id.Dev, Ino: id.Ino}, idDenied)
 }
 
 func statID(path string) (enforcer.FileID, error) {
@@ -518,7 +518,7 @@ func (l *Loader) Protect(pid uint32) error {
 
 // ---- policy programming --------------------------------------------------
 
-// Program writes a compiled policy into the maps: inode trust/quarantine, the
+// Program writes a compiled policy into the maps: inode trust/deny, the
 // egress default, and any egress rules that carry a literal IP. Host and CIDR
 // rules (which need DNS resolution and an LPM trie) are returned as deferred so
 // the caller can resolve them; the open reference programs literal IPs only.

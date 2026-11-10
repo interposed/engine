@@ -38,8 +38,8 @@ kernels, not yet the full 6.1+ spread.
 
 ### #long-path (C1)
 Build a directory tree whose absolute path is ≥ 300 bytes. Copy a payload in and
-hardlink a quarantined binary in. Assert: exec of the payload is DENIED; exec of
-the quarantined hardlink is DENIED; open-for-write of a file at that depth is
+hardlink a denied binary in. Assert: exec of the payload is DENIED; exec of
+the denied hardlink is DENIED; open-for-write of a file at that depth is
 DENIED. On the old code all three are allowed.
 
 ### #thread-exit (C2)
@@ -54,7 +54,7 @@ exec a payload — assert gated. On the old code the reparented/deep child is
 unwatched and allowed.
 
 ### #mutation (H1 / A3 / A1)
-Quarantine a file by inode. Then: `ln` it to a new name and read it — DENIED;
+Deny a file by inode. Then: `ln` it to a new name and read it — DENIED;
 `mv` a protected file — DENIED; `truncate` a protected file — DENIED. On the old
 code the hardlink/rename re-keys the path and the read passes; truncate never
 hit a hook.
@@ -67,7 +67,7 @@ on the sendmsg path.
 
 ### #io-uring (A2)
 Submit `IORING_OP_CONNECT` to a denied host and `IORING_OP_OPENAT` of a
-quarantined file via `io_uring_enter`. Assert both DENIED (they re-enter the
+denied file via `io_uring_enter`. Assert both DENIED (they re-enter the
 same connect / file_open hooks). This path was previously asserted, not proven;
 it proves the async path is covered.
 

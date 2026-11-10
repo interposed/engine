@@ -171,7 +171,7 @@ type Enforcer interface {
 
 	// SetObserveMode toggles OBSERVE posture for policy gating: a would-be
 	// policy deny is recorded as a would-deny and allowed through instead of
-	// blocked. Integrity denials (self-protection, quarantine, namespace and
+	// blocked. Integrity denials (self-protection, deny, namespace and
 	// truncation failures) stay hard in either mode.
 	SetObserveMode(observe bool) error
 	// SetStopProtect toggles root-proof mode: when on, stopping the daemon
@@ -182,11 +182,11 @@ type Enforcer interface {
 	// permitted while root-proof mode is on.
 	Unlock(d time.Duration) error
 
-	// QuarantineBinary denies every future exec of the binary at path at the
+	// DenyBinary denies every future exec of the binary at path at the
 	// bprm_check hook, regardless of parent. Idempotent.
-	QuarantineBinary(path string) error
-	// UnquarantineBinary removes a quarantine. Idempotent.
-	UnquarantineBinary(path string) error
+	DenyBinary(path string) error
+	// UndenyBinary removes a deny. Idempotent.
+	UndenyBinary(path string) error
 
 	// Close detaches programs and releases resources. Idempotent.
 	Close() error

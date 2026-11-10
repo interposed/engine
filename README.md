@@ -47,8 +47,8 @@ why `duo` is enforcer + identity and the gate first appears at `trio`.
 ## What it is honest about
 
 - **Coercive-lite is write + egress governance, not read confidentiality.**
-  Reads of non-quarantined files are not gated; the boundary is on what an agent
-  can *change* and *reach*. Quarantined files are denied on read too.
+  Reads of non-denied files are not gated; the boundary is on what an agent
+  can *change* and *reach*. Denied files are denied on read too.
 - **Enforcement rests on effects.** Exec gating is a signal, not the whole story;
   the load-bearing denials are on connect and write. Identity is `(device,
   inode)`, so a renamed or bind-mounted path cannot launder a decision.

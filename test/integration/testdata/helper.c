@@ -1,7 +1,7 @@
 // helper.c - the subprocess driver for the kernel-layer regression tests.
 //
 // The harness execs this helper, which immediately raises SIGSTOP so the parent
-// can add its pid to the watch set (or program a quarantine/egress rule) with no
+// can add its pid to the watch set (or program a deny/egress rule) with no
 // race. On SIGCONT it performs exactly one gated action and exits:
 //
 //     exit 42  -> the action was BLOCKED (errno EPERM or EACCES): enforcement held
@@ -304,7 +304,7 @@ static void prep_uring_open(struct io_uring_sqe *sqe, void *c) {
 	sqe->addr = (uint64_t)(uintptr_t)x->path;
 	sqe->open_flags = O_RDONLY;
 }
-// A2 / H1: IORING_OP_OPENAT re-enters file_open; a quarantined inode must deny.
+// A2 / H1: IORING_OP_OPENAT re-enters file_open; a denied inode must deny.
 static int do_iouring_open(const char *path) {
 	struct uring_open_ctx c = { path };
 	int res = uring_one(prep_uring_open, &c);

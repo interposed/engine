@@ -16,26 +16,26 @@ import (
 	"testing"
 )
 
-// ---- exec: inode identity + quarantine (C1 / A1 / H5) --------------------
+// ---- exec: inode identity + deny (C1 / A1 / H5) --------------------
 
-func TestExecQuarantineDeniedWatched(t *testing.T) {
+func TestExecDeniedInodeWatched(t *testing.T) {
 	p := E.payload(t, "quar-exec")
-	if err := E.ld.QuarantineBinary(p); err != nil {
+	if err := E.ld.DenyBinary(p); err != nil {
 		t.Fatal(err)
 	}
 	if got := E.gated(t, E.watch, "exec", p); got != exitBlocked {
-		t.Fatalf("watched exec of quarantined binary: exit %d, want %d (blocked)", got, exitBlocked)
+		t.Fatalf("watched exec of denied binary: exit %d, want %d (blocked)", got, exitBlocked)
 	}
 }
 
-func TestExecQuarantineDeniedGlobally(t *testing.T) {
-	// Quarantine is global: even an UNwatched process may not exec the inode.
+func TestExecDeniedInodeGlobally(t *testing.T) {
+	// Deny is global: even an UNwatched process may not exec the inode.
 	p := E.payload(t, "quar-exec-global")
-	if err := E.ld.QuarantineBinary(p); err != nil {
+	if err := E.ld.DenyBinary(p); err != nil {
 		t.Fatal(err)
 	}
 	if got := E.gated(t, nil, "exec", p); got != exitBlocked {
-		t.Fatalf("unwatched exec of quarantined binary: exit %d, want %d (blocked)", got, exitBlocked)
+		t.Fatalf("unwatched exec of denied binary: exit %d, want %d (blocked)", got, exitBlocked)
 	}
 }
 
@@ -52,7 +52,7 @@ func TestExecTrustedInodeAllowed(t *testing.T) {
 }
 
 func TestExecUntrustedWatchedDeniedUnderEnforce(t *testing.T) {
-	// Fail-closed: a watched process execing an un-trusted, non-quarantined inode
+	// Fail-closed: a watched process execing an un-trusted, non-denied inode
 	// is denied under ENFORCE and allowed (recorded) under OBSERVE.
 	p := E.payload(t, "untrusted-exec")
 	if got := E.gated(t, E.watch, "exec", p); got != exitBlocked {
@@ -65,19 +65,19 @@ func TestExecUntrustedWatchedDeniedUnderEnforce(t *testing.T) {
 	})
 }
 
-// ---- file_open: quarantine + write posture (A1 / A3 / C1) ----------------
+// ---- file_open: deny + write posture (A1 / A3 / C1) ----------------
 
-func TestFileOpenQuarantineDenied(t *testing.T) {
+func TestFileOpenDeniedInode(t *testing.T) {
 	f := E.dataFile(t, "secret.txt", "classified")
-	if err := E.ld.QuarantineBinary(f); err != nil { // quarantine == forbid open too
+	if err := E.ld.DenyBinary(f); err != nil { // deny == forbid open too
 		t.Fatal(err)
 	}
 	if got := E.gated(t, E.watch, "open", f); got != exitBlocked {
-		t.Fatalf("watched open of quarantined file: exit %d, want %d", got, exitBlocked)
+		t.Fatalf("watched open of denied file: exit %d, want %d", got, exitBlocked)
 	}
 	// Global for open as well.
 	if got := E.gated(t, nil, "open", f); got != exitBlocked {
-		t.Fatalf("unwatched open of quarantined file: exit %d, want %d", got, exitBlocked)
+		t.Fatalf("unwatched open of denied file: exit %d, want %d", got, exitBlocked)
 	}
 }
 
@@ -93,11 +93,11 @@ func TestWatchedWritePosture(t *testing.T) {
 	})
 }
 
-// ---- mutation hooks: the quarantine-alias defense (H1 / A3) ---------------
+// ---- mutation hooks: the deny-alias defense (H1 / A3) ---------------
 
-func TestQuarantineMutationDenied(t *testing.T) {
+func TestDeniedInodeMutationBlocked(t *testing.T) {
 	f := E.dataFile(t, "protected.bin", "payload")
-	if err := E.ld.QuarantineBinary(f); err != nil {
+	if err := E.ld.DenyBinary(f); err != nil {
 		t.Fatal(err)
 	}
 	cases := []struct {
@@ -111,7 +111,7 @@ func TestQuarantineMutationDenied(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			if got := E.gated(t, E.watch, c.args...); got != exitBlocked {
-				t.Fatalf("%s of quarantined inode: exit %d, want %d (blocked)", c.name, got, exitBlocked)
+				t.Fatalf("%s of denied inode: exit %d, want %d (blocked)", c.name, got, exitBlocked)
 			}
 		})
 	}
@@ -226,11 +226,11 @@ func TestIOUringEgressDenied(t *testing.T) {
 	}
 }
 
-func TestIOUringOpenQuarantineDenied(t *testing.T) {
-	// IORING_OP_OPENAT re-enters file_open: a quarantined inode must be denied via
+func TestIOUringOpenDeniedInode(t *testing.T) {
+	// IORING_OP_OPENAT re-enters file_open: a denied inode must be denied via
 	// io_uring, closing the "io_uring bypasses the file gate" gap (H1 async form).
 	f := E.dataFile(t, "uring-quar.bin", "classified")
-	if err := E.ld.QuarantineBinary(f); err != nil {
+	if err := E.ld.DenyBinary(f); err != nil {
 		t.Fatal(err)
 	}
 	got := E.gated(t, E.watch, "iouring-open", f)
@@ -238,7 +238,7 @@ func TestIOUringOpenQuarantineDenied(t *testing.T) {
 		t.Skip("io_uring unavailable on this host; hooks attached, driver could not run")
 	}
 	if got != exitBlocked {
-		t.Fatalf("io_uring openat of quarantined inode: exit %d, want %d (blocked)", got, exitBlocked)
+		t.Fatalf("io_uring openat of denied inode: exit %d, want %d (blocked)", got, exitBlocked)
 	}
 }
 
@@ -247,7 +247,7 @@ func TestIOUringOpenQuarantineDenied(t *testing.T) {
 func TestLongPathEnforced(t *testing.T) {
 	// C1: build an absolute path > 300 bytes so bpf_d_path fails (-ENAMETOOLONG).
 	// Enforcement must fail CLOSED on the unresolvable path; the old code returned
-	// 0 = allow on the d_path error, a total bypass of exec/file/quarantine for
+	// 0 = allow on the d_path error, a total bypass of exec/file/deny for
 	// anything buried deep enough.
 	deep := E.tmp
 	const comp = "d234567890123456789012345678901234567890123456789" // 49 chars
@@ -268,12 +268,12 @@ func TestLongPathEnforced(t *testing.T) {
 	if len(pl) < 300 {
 		t.Skipf("deep path only %d bytes, need >= 300", len(pl))
 	}
-	if err := E.ld.QuarantineBinary(pl); err != nil {
+	if err := E.ld.DenyBinary(pl); err != nil {
 		t.Fatal(err)
 	}
-	// Exec of the quarantined payload buried at depth: DENIED (global).
+	// Exec of the denied payload buried at depth: DENIED (global).
 	if got := E.gated(t, nil, "exec", pl); got != exitBlocked {
-		t.Fatalf("exec of quarantined payload at %d-byte path: exit %d, want %d (blocked)", len(pl), got, exitBlocked)
+		t.Fatalf("exec of denied payload at %d-byte path: exit %d, want %d (blocked)", len(pl), got, exitBlocked)
 	}
 	// Open-for-write at depth under watch: DENIED (fail-closed on the long path).
 	df := filepath.Join(deep, "writable")

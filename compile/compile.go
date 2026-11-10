@@ -1,7 +1,7 @@
 //go:build unix
 
 // Package compile turns a policy.Policy into the concrete entries the kernel
-// backend programs into its BPF maps: inode-keyed exec/quarantine trust, and the
+// backend programs into its BPF maps: inode-keyed exec/deny trust, and the
 // structured egress rules the loader resolves. It is the bridge between the
 // portable policy model and the maps in bpf/common.bpf.h.
 //
@@ -23,9 +23,9 @@ import (
 
 // Verdict bits mirror enum id_verdict in bpf/common.bpf.h.
 const (
-	TrustExec  uint32 = 1 << 0
-	TrustOpen  uint32 = 1 << 1
-	Quarantine uint32 = 1 << 2
+	TrustExec uint32 = 1 << 0
+	TrustOpen uint32 = 1 << 1
+	Denied    uint32 = 1 << 2
 )
 
 // MapEntries is the compiled, loadable form of a policy.
@@ -64,15 +64,16 @@ func StatResolver(path string) (enforcer.FileID, error) {
 	}
 	// st.Dev from stat(2) is in new_encode_dev form; the BPF programs key on the
 	// raw kernel dev_t read from inode->i_sb->s_dev (MKDEV form). Convert, or the
-	// inode trust/quarantine keys never match. See kernelDev.
+	// inode trust/deny keys never match. See kernelDev.
 	return enforcer.FileID{Dev: kernelDev(uint64(st.Dev)), Ino: uint64(st.Ino)}, nil
 }
 
 // Compile resolves a policy into map entries using resolve (StatResolver when
 // nil). Exec rules with a path are resolved to an inode trust entry; exec rules
 // that already carry an inode are used directly. Allow -> TrustExec; Deny on a
-// path is recorded as Quarantine of that inode (deny-by-identity); Ask is left
-// to the runtime gate and produces no static entry.
+// path is recorded as Denied of that inode (deny-by-identity); Quarantine is
+// left to the runtime gate (held pending approval, fail-closed) and produces no
+// static entry.
 func Compile(p *policy.Policy, resolve Resolver) (*MapEntries, error) {
 	if p == nil {
 		return nil, fmt.Errorf("compile: nil policy")
@@ -110,7 +111,7 @@ func Compile(p *policy.Policy, resolve Resolver) (*MapEntries, error) {
 		case policy.Allow:
 			me.TrustByID[id] |= TrustExec
 		case policy.Deny:
-			me.TrustByID[id] |= Quarantine
+			me.TrustByID[id] |= Denied
 		}
 	}
 

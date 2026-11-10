@@ -26,9 +26,9 @@ pinned). Zero disruption.
 
 The behavioral layer found three defects the verifier alone could not:
 
-1. **Identity bitmask contract bug.** `ID_QUARANTINE` was `3` in the BPF enum but
-   the Go side writes the bit `1<<2 = 4`; `4 & 3 == 0`, so the quarantine check
-   never matched and every inode quarantine silently fell open. Fixed to proper
+1. **Identity bitmask contract bug.** `ID_DENIED` was `3` in the BPF enum but
+   the Go side writes the bit `1<<2 = 4`; `4 & 3 == 0`, so the deny check
+   never matched and every inode deny silently fell open. Fixed to proper
    bit flags (`common.bpf.h`).
 2. **dev encoding mismatch.** Go's `stat` returns `st_dev` in `new_encode_dev`
    form; the BPF reads the raw kernel `i_sb->s_dev` (MKDEV form). They differ on
@@ -46,13 +46,13 @@ The first two were invisible on a verifier-only run; the third was invisible on
 
 | Test | Proves | Finding |
 |---|---|---|
-| `ExecQuarantineDeniedWatched` | watched exec of a quarantined inode is denied | A1 |
-| `ExecQuarantineDeniedGlobally` | quarantine is global: even an unwatched exec is denied | A1 |
+| `ExecDeniedInodeWatched` | watched exec of a denied inode is denied | A1 |
+| `ExecDeniedInodeGlobally` | deny is global: even an unwatched exec is denied | A1 |
 | `ExecTrustedInodeAllowed` | per-inode exec trust allows (per-kind trust) | H5 |
 | `ExecUntrustedWatchedDeniedUnderEnforce` | fail-closed under ENFORCE, recorded under OBSERVE | posture |
-| `FileOpenQuarantineDenied` | open of a quarantined inode denied (watched + global) | A1 |
+| `FileOpenDeniedInode` | open of a denied inode denied (watched + global) | A1 |
 | `WatchedWritePosture` | watched write denied (ENFORCE) / recorded (OBSERVE) | posture |
-| `QuarantineMutationDenied/{hardlink,rename,truncate}` | quarantine can't be shed by aliasing the inode | H1 / A3 |
+| `DeniedInodeMutationBlocked/{hardlink,rename,truncate}` | deny can't be shed by aliasing the inode | H1 / A3 |
 | `ConnectEgress` | watched connect to a denied host denied; allowed host allowed | egress |
 | `EgressOnlyGated` | egress-only pid gated on connect AND sendmsg | H2 |
 | `UDPSendmsgFullWatched` | UDP sendto to a denied host denied | H2 |
@@ -63,13 +63,13 @@ The first two were invisible on a verifier-only run; the third was invisible on
 | `DoubleForkStaysWatched` | a reparented double-forked grandchild stays watched | **C3** |
 | `WatchedCannotKillProtected` | a watched agent can't signal a protected pid | self-protect |
 | `IOUringEgressDenied` | async `IORING_OP_CONNECT` to a denied host is denied (raw, liburing-free driver) | **A2** |
-| `IOUringOpenQuarantineDenied` | async `IORING_OP_OPENAT` of a quarantined inode is denied | **A2 / H1** |
-| `LongPathEnforced` | a quarantined payload under a >300-byte path denies on exec and on watched write | **C1** |
+| `IOUringOpenDeniedInode` | async `IORING_OP_OPENAT` of a denied inode is denied | **A2 / H1** |
+| `LongPathEnforced` | a denied payload under a >300-byte path denies on exec and on watched write | **C1** |
 | `NetlinkRestricted` | watched `NETLINK_NETFILTER` (SOCK_DGRAM) denied; `NETLINK_ROUTE` allowed | **H4** net-side |
 | `RtnetlinkRawAllowed` | rtnetlink `NETLINK_ROUTE` over `SOCK_RAW` allowed (ip/ss/getaddrinfo path); `NETLINK_NETFILTER` over `SOCK_RAW` still denied | **H4** net-side |
 
 C1 (long-path `d_path` fail-closed) is now closed by `LongPathEnforced` (above):
-exec of a quarantined inode buried under a >300-byte path and a watched write at
+exec of a denied inode buried under a >300-byte path and a watched write at
 that depth both deny — the unresolvable-`bpf_d_path` branch fails closed.
 
 The io_uring row is no longer a skip: a self-contained driver issues real
@@ -90,11 +90,11 @@ path into a fixed BPF stack buffer. When a file sits under a directory tree
 whose absolute path is longer than that buffer (≥ ~300 bytes is enough), the
 helper returns an error and no usable path. The old code read the path, and a
 path it could not resolve matched no rule, so the action was **allowed** — a
-bury-it-deep bypass for both quarantine and protected-subtree checks. The fix
+bury-it-deep bypass for both deny and protected-subtree checks. The fix
 treats an unresolvable path as a **deny** on the enforced paths (fail-closed,
 `lsm_ret`). This is now proven *directly* by `LongPathEnforced`: it builds the
 ≥300-byte directory tree (repeated 49-char components), copies a payload in and
-quarantines it, then asserts global exec of the quarantined inode and a watched
+denies it, then asserts global exec of the denied inode and a watched
 write at that depth are both DENIED — green on 6.12 + 7.0. The C1 gap is closed.
 
 **C2 — thread exit keeps the watch.** The watched set is keyed by the thread
@@ -123,22 +123,22 @@ and allowed.
 ### Identity, not name
 
 **Inode identity (A1).** Identity is the inode pair `struct file_id {dev; ino}`,
-never the path. A binary quarantined by inode stays quarantined through every
+never the path. A binary denied by inode stays denied through every
 name, hardlink, bind-mount or rename that reaches the same inode, and a
 deleted/`memfd` binary (no path at all) is still identified. The dev half must
 match the kernel's own encoding — the `kernelDev` fix (MKDEV vs `new_encode_dev`)
-is what makes the key line up on block-backed filesystems. `ExecQuarantineDenied*`
-proves exec of a quarantined inode is denied both for a watched process and
-**globally** (quarantine is not scoped to the watch set); `FileOpenQuarantineDenied`
+is what makes the key line up on block-backed filesystems. `ExecDeniedInode*`
+proves exec of a denied inode is denied both for a watched process and
+**globally** (deny is not scoped to the watch set); `FileOpenDeniedInode`
 proves the same on the `file_open` path; `ExecTrustedInodeAllowed` proves trust
 is *per-kind* (an exec-trusted inode is allowed to exec but is not thereby
-open-trusted). The bitmask fix (`ID_TRUST_EXEC/OPEN/QUARANTINE` as `1<<0/1/2`)
+open-trusted). The bitmask fix (`ID_TRUST_EXEC/OPEN/DENIED` as `1<<0/1/2`)
 is what makes those per-kind bits separable — the bug it replaced made
-quarantine never match at all.
+deny never match at all.
 
-**Mutation / quarantine-alias (H1 / A3).** The corollary of inode identity: you
-cannot shed a quarantine or escape a protection by **re-keying the path**.
-`QuarantineMutationDenied/hardlink` hardlinks a quarantined file to a fresh name
+**Mutation / deny-alias (H1 / A3).** The corollary of inode identity: you
+cannot shed a deny or escape a protection by **re-keying the path**.
+`DeniedInodeMutationBlocked/hardlink` hardlinks a denied file to a fresh name
 and reads it — DENIED, because the new name resolves to the same inode.
 `.../rename` renames a protected file and `.../truncate` truncates one — both
 DENIED. Truncate matters specially: on the old code `truncate()` never hit a
@@ -171,7 +171,7 @@ close the "same host, different address family" gap around a v4-only policy.
 ## Not yet covered (honest gaps)
 
 - **io_uring behavioral** — **now covered**: `IOUringEgressDenied` and
-  `IOUringOpenQuarantineDenied` drive real `IORING_OP_CONNECT` / `IORING_OP_OPENAT`
+  `IOUringOpenDeniedInode` drive real `IORING_OP_CONNECT` / `IORING_OP_OPENAT`
   SQEs and assert the deny on both kernels. Remaining: `IORING_OP_UNLINKAT` /
   `RENAMEAT` not yet each individually driven.
 - **Persistence / pinning (H3)** — the loader deliberately does not pin (clean

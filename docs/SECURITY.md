@@ -12,7 +12,7 @@ cannot re-point a trusted decision at a different file.
 ## What it does not defend (stated plainly)
 
 - **Read confidentiality.** Coercive-lite governs what an agent can *change* and
-  *reach*, not what it can read. Non-quarantined reads are not gated. Quarantined
+  *reach*, not what it can read. Non-denied reads are not gated. Denied
   files are denied on read.
 - **A hostile root.** Root on the host can unload kernel programs and edit maps.
   The core *raises the cost* (root-proof mode gates detach and daemon-kill, maps
@@ -46,7 +46,7 @@ rather than a trusted given.
 - **Fail-closed by default.** Unreadable policy → refuse to run. Unresolvable
   path → deny. Mutating "ask" with no approver → deny. Unconfigured map → deny.
 - **OBSERVE** records a policy deny as a would-deny and allows it through, for
-  rollout. Integrity denials (self-protection, quarantine, path-unresolvable)
+  rollout. Integrity denials (self-protection, deny, path-unresolvable)
   stay hard in either posture.
 
 ## Reporting

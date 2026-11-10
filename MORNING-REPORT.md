@@ -7,7 +7,7 @@ touched**. human-gate got one small local, uncommitted adapter (below).
 ## Headlines (updated — loader built, kernel layer green)
 
 1. **Proven, not just compiled.** **22 behavioral cases pass on 6.12 and 7.0,
-   no skips.** The three criticals (C1/C2/C3), inode identity, mutation/quarantine-
+   no skips.** The three criticals (C1/C2/C3), inode identity, mutation/deny-
    alias, egress, NAT64, raw-socket, self-protection, the **io_uring async surface**
    (`IORING_OP_CONNECT` / `IORING_OP_OPENAT` both denied), the **C1 long-path**
    fail-closed (dedicated >300-byte case), and the **H4 netlink** restriction
@@ -20,7 +20,7 @@ touched**. human-gate got one small local, uncommitted adapter (below).
    is raw (no liburing), so nothing is installed on the live boxes. Full results
    and the per-mechanism detail: `docs/TESTMATRIX.md`.
 2. **The matrix earned its keep** — it caught three real defects the verifier
-   could not (a quarantine bitmask contract bug, a dev-encoding mismatch, and a
+   could not (a deny bitmask contract bug, a dev-encoding mismatch, and a
    kernel-7.0 verifier rejection that 6.12 masked). All fixed and re-proven green.
 3. **Decisions applied:** repo name `core`; license split committed —
    `LICENSE` (Apache-2.0, Go) + `bpf/LICENSE` (GPL-2.0, BPF). The internal

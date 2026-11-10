@@ -25,7 +25,7 @@ every program on a live kernel and the behavioral suite is **green on 6.12
 C3, H1, H2 and L2 are now closed (☑)** with passing kernel tests. **C1** closed
 outright by a dedicated ≥300-byte case (exec + watched write at depth both deny).
 The **io_uring** async surface is now behaviorally driven, not skipped:
-`IORING_OP_CONNECT` to a denied host and `IORING_OP_OPENAT` of a quarantined inode
+`IORING_OP_CONNECT` to a denied host and `IORING_OP_OPENAT` of a denied inode
 both deny on both kernels (A2). The **H4 net-side** (netlink) is proven — the
 nf_tables `NETLINK_NETFILTER` LPE surface is denied while `NETLINK_ROUTE` stays
 usable — but **H4 overall stays ☐** until the userns/chroot ns-side hooks land,
@@ -45,8 +45,8 @@ Severity is the red-team's. "Verify" = the exploit's own regression test, writte
 ## Critical — a non-root watched agent bypasses the core gate
 
 ### C1 ☑ `bpf_d_path` error treated as allow (long-path bypass)
-> Closed with a dedicated kernel case (`TestLongPathEnforced`, green on 6.12 + 7.0): a quarantined payload buried under a >300-byte path is denied both on global exec and on a watched write at depth. The unresolvable-`bpf_d_path` branch now fails closed.
-- **Finding:** in `file_open` and `bprm_check`, a `bpf_d_path` error (returned for any path ≥ 256 bytes, which fails `-ENAMETOOLONG`) returns 0 = allow. The "truncation deny" code never runs. A watched agent builds a ≥ 300-byte directory, drops or hardlinks a payload there, and execs/writes it ungated — quarantine included. Total bypass of exec, file, and quarantine for the watched tree.
+> Closed with a dedicated kernel case (`TestLongPathEnforced`, green on 6.12 + 7.0): a denied payload buried under a >300-byte path is denied both on global exec and on a watched write at depth. The unresolvable-`bpf_d_path` branch now fails closed.
+- **Finding:** in `file_open` and `bprm_check`, a `bpf_d_path` error (returned for any path ≥ 256 bytes, which fails `-ENAMETOOLONG`) returns 0 = allow. The "truncation deny" code never runs. A watched agent builds a ≥ 300-byte directory, drops or hardlinks a payload there, and execs/writes it ungated — deny included. Total bypass of exec, file, and deny for the watched tree.
 - **Source:** interpose `lsm.c:860-863` (file), `:969-970` (bprm).
 - **Fix:** treat `bpf_d_path` error as a **hard deny** (not observe-able), and in `bprm_check` place the deny **before** the watched-pid check so an unresolvable path denies regardless of parent. See `bpf/exec.bpf.c`, `bpf/file.bpf.c`.
 - **Verify:** open and exec a 300-byte path; both must deny. `TESTPLAN.md#long-path` — green on both kernels.
@@ -67,11 +67,11 @@ Severity is the red-team's. "Verify" = the exploit's own regression test, writte
 
 ## High
 
-### H1 ☑ no mutation hooks → quarantine path-aliasable, file.delete/write unenforced (A3 + A1)
-> Closed for the filesystem paths (hardlink / rename / truncate green on both kernels). The **io_uring surface** is now behaviorally driven, not just attached: `TestIOUringOpenQuarantineDenied` (`IORING_OP_OPENAT` of a quarantined inode) and `TestIOUringEgressDenied` (`IORING_OP_CONNECT` to a denied host) both deny on 6.12 + 7.0, via a raw, liburing-free driver (A2). Remaining io_uring file ops (`IORING_OP_UNLINKAT`/`RENAMEAT`) ride the same `file->f_inode` keying but are not yet each individually driven.
-- **Finding:** the only file hook is `lsm/file_open`. `truncate`, `unlink`, `rename`, `link`, `symlink`, `chmod`, `chown`, and the io_uring equivalents never reach it. A hardlink or rename gives a quarantined file a new name that hashes differently, and lite-mode reads are ungated, so the quarantine is defeated. "file.delete"/"file.write" policy kinds are not actually enforced.
-- **Fix:** add `lsm/path_unlink`, `path_rename`, `path_link`, `path_symlink`, `path_truncate`, `path_chmod`, `path_chown` (A3), each keyed like `file_open`; and key quarantine + file identity on `(s_dev, i_ino)` read from `file->f_inode`, not only the path (A1). Deny link/rename onto or from a quarantined inode. See `bpf/file.bpf.c`.
-- **Verify:** hardlink then read a quarantined file → deny; rename a protected file → deny; truncate a protected file → deny. `TESTPLAN.md#mutation`.
+### H1 ☑ no mutation hooks → deny path-aliasable, file.delete/write unenforced (A3 + A1)
+> Closed for the filesystem paths (hardlink / rename / truncate green on both kernels). The **io_uring surface** is now behaviorally driven, not just attached: `TestIOUringOpenDeniedInode` (`IORING_OP_OPENAT` of a denied inode) and `TestIOUringEgressDenied` (`IORING_OP_CONNECT` to a denied host) both deny on 6.12 + 7.0, via a raw, liburing-free driver (A2). Remaining io_uring file ops (`IORING_OP_UNLINKAT`/`RENAMEAT`) ride the same `file->f_inode` keying but are not yet each individually driven.
+- **Finding:** the only file hook is `lsm/file_open`. `truncate`, `unlink`, `rename`, `link`, `symlink`, `chmod`, `chown`, and the io_uring equivalents never reach it. A hardlink or rename gives a denied file a new name that hashes differently, and lite-mode reads are ungated, so the deny is defeated. "file.delete"/"file.write" policy kinds are not actually enforced.
+- **Fix:** add `lsm/path_unlink`, `path_rename`, `path_link`, `path_symlink`, `path_truncate`, `path_chmod`, `path_chown` (A3), each keyed like `file_open`; and key deny + file identity on `(s_dev, i_ino)` read from `file->f_inode`, not only the path (A1). Deny link/rename onto or from a denied inode. See `bpf/file.bpf.c`.
+- **Verify:** hardlink then read a denied file → deny; rename a protected file → deny; truncate a protected file → deny. `TESTPLAN.md#mutation`.
 
 ### H2 ☑ `socket_sendmsg` skips egress-only pids and the infra floor
 - **Finding:** `gate_msg_dest` runs only for fully-watched pids via `find_watched_ancestor_any`; it never walks `egress_watch`, and it omits the infra floor, the deny map, and per-handle folding that `socket_connect` applies. An egress-only cell does `sendto()`/`sendto(MSG_FASTOPEN)` to the metadata IP or any denied host and is not examined.
@@ -80,7 +80,7 @@ Severity is the red-team's. "Verify" = the exploit's own regression test, writte
 - **Verify:** from an egress-only pid, `sendto` UDP to a denied host and `sendto(MSG_FASTOPEN)` to one → both deny. `TESTPLAN.md#sendmsg-egress`.
 
 ### H3 ☐ daemon death is total fail-open; root-proof mode is thin
-- **Finding:** LSM links and maps are not pinned, so any daemon exit/crash/upgrade detaches everything and loses all watch/trust/quarantine state with no re-adopt. Root-proof mode gates only two bpf() commands; `BPF_MAP_UPDATE_ELEM` on `enforcement_mode`/`daemon_unlock`/`trust_paths` and `BPF_LINK_UPDATE` remain open to root. `task_kill` protects only the daemon tgid, not the run-wrapper/helpers.
+- **Finding:** LSM links and maps are not pinned, so any daemon exit/crash/upgrade detaches everything and loses all watch/trust/deny state with no re-adopt. Root-proof mode gates only two bpf() commands; `BPF_MAP_UPDATE_ELEM` on `enforcement_mode`/`daemon_unlock`/`trust_paths` and `BPF_LINK_UPDATE` remain open to root. `task_kill` protects only the daemon tgid, not the run-wrapper/helpers.
 - **Fix:** pin links + maps in bpffs; add `lsm/bpf` gating for map-update and link-update on our own objects by map id; protect wrapper/helper pids; `OOMScoreAdjust=-1000` in the unit; default `stop_protect` on with a documented unlock. Partly new design — track in TESTPLAN.
 - **Verify:** kill -9 the daemon, assert pinned programs still deny a watched agent; as root attempt `LINK_UPDATE` on a core link in root-proof mode → deny. `TESTPLAN.md#persistence`.
 
@@ -119,7 +119,7 @@ The core must not re-import the stack's known issues. Two patterns from `securit
 
 ## Over-claims to correct before any public prose
 
-The red-team flagged language in the original enforcer source that the public README must not inherit: "truncation closed" (it fails open), "quarantine catches respawns" (hardlink/rename/copy/long-path defeat it), "file.delete/file.write enforced" (no hook), "root-proof mode" (thin), "mandatory infra floor no allow-list can punch through" (connect only). The core's docs state the real posture: coercive-lite is **write + egress governance, not read confidentiality** (except quarantined paths), and enforcement rests on effects.
+The red-team flagged language in the original enforcer source that the public README must not inherit: "truncation closed" (it fails open), "deny catches respawns" (hardlink/rename/copy/long-path defeat it), "file.delete/file.write enforced" (no hook), "root-proof mode" (thin), "mandatory infra floor no allow-list can punch through" (connect only). The core's docs state the real posture: coercive-lite is **write + egress governance, not read confidentiality** (except denied paths), and enforcement rests on effects.
 
 ---
 
@@ -130,7 +130,7 @@ The red-team flagged language in the original enforcer source that the public RE
 | Exec decides on inode identity, denies unlinked binaries | `policy.TestDecideExecInodeWins`, `TestDecideExecUnlinkedDenied` (green) + `TESTPLAN#long-path`, `#exec-soft` (kernel) |
 | Egress denies before it allows; metadata floor holds | `policy.TestDecideEgressDenyBeforeAllow`, `TestEgressMetadataDeny` (green) + `TESTPLAN#sendmsg-egress` (kernel) |
 | Default is fail-closed | `policy.TestNormalizeNeverAllows`, `compose.TestCoreIsFailClosed` (green) |
-| Quarantine survives rename/hardlink | `QuarantineMutationDenied/{hardlink,rename,truncate}` (kernel green, 6.12+7.0) |
+| Deny survives rename/hardlink | `DeniedInodeMutationBlocked/{hardlink,rename,truncate}` (kernel green, 6.12+7.0) |
 | Watch survives thread exit and double-fork | `ThreadExitKeepsWatch`, `DoubleForkStaysWatched` (kernel green, 6.12+7.0) |
 | Egress-only pid gated on sendmsg; v4-mapped + NAT64 denied | `EgressOnlyGated`, `V4MappedNormalized`, `NAT64FormDenied` (kernel green) |
 | Shipped profiles are valid | `policy.TestShippedProfilesValid` (green) |

@@ -1,13 +1,13 @@
 # observe: the same rule set as agent-strict but in OBSERVE posture. A policy
 # deny is recorded as a would-deny and allowed through, so you can watch what an
 # agent would be blocked from doing before you switch to enforce. Integrity
-# denials (self-protection, quarantine) stay hard regardless of posture.
+# denials (self-protection, denied inodes) stay hard regardless of posture.
 version: 1
 name: observe
 posture: observe
 
 defaults:
-  exec: ask
+  exec: quarantine
   file_write: deny
   egress: deny
 
