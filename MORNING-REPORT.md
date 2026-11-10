@@ -4,19 +4,27 @@ Built autonomously overnight. All work is **local, nothing pushed**. The legacy
 daemon and operator were **not touched** (read only). aauth-go was **not
 touched**. human-gate got one small local, uncommitted adapter (below).
 
-## Headlines
+## Headlines (updated — loader built, kernel layer green)
 
-1. **The BPF enforcer compiles and passes the kernel verifier on a live kernel
-   (Linux 6.12).** The three critical fixes (C1/C2/C3), inode identity (A1), the
-   mutation hooks (A3), self-protection, and new io_uring hooks are all
-   kernel-valid. Verifier-valid is necessary, not sufficient — behavioral
-   attach-tests are the remaining gate.
-2. **Two new repos exist, both green:** `core` (the open enforcer) and
-   `interposed` (`core-stack/`, remote `interposed/interposed`) which composes
-   core + aauth-go + human-gate into the future daemon.
-3. **Every competitor/product name is scrubbed** from the repos. Nothing named.
-4. **Still need you:** license split (BPF=GPL-2.0, Go=Apache-2.0) and whether the
-   open repo is named `core` or something else (`docs/DECISIONS.md`).
+1. **The loader is built and the behavioral kernel layer is GREEN on two
+   kernels.** `loader/` (cilium/ebpf) loads the five objects, shares the common
+   maps, attaches every hook, and runs — and the 19-case behavioral suite passes
+   on **Linux 6.12.107 (Debian 13)** and **7.0.0-27 (Ubuntu 26.04)**, one CO-RE
+   build on both, alongside a live interpose daemon with zero disruption. The
+   three criticals (C1/C2/C3), inode identity (A1), mutation (A3/H1), egress
+   (H2), NAT64/v4-mapped, raw-socket (H4) and self-protection are now *proven*,
+   not just verifier-valid. Full results: `docs/TESTMATRIX.md`.
+2. **The matrix earned its keep** — it caught three real defects the verifier
+   could not (a quarantine bitmask contract bug, a dev-encoding mismatch, and a
+   kernel-7.0 verifier rejection that 6.12 masked). All fixed and re-proven green.
+3. **Decisions applied:** repo name `core`; license split committed —
+   `LICENSE` (Apache-2.0, Go) + `bpf/LICENSE` (GPL-2.0, BPF). The internal
+   `docs/DECISIONS.md` is now **out of git** (gitignored), as you asked.
+4. **The gate still holds:** no public tag until the kernel layer is green across
+   the *full* 6.1+ matrix. Two kernels are proven; 6.1/6.6 LTS and io_uring
+   behavioral remain. Nothing is pushed.
+5. `interposed` (`core-stack/`, remote `interposed/interposed`) composes core +
+   aauth-go + human-gate; every competitor/product name stays scrubbed.
 
 ## Verified on a live kernel (Debian trixie, 6.12.107, clang 19)
 
@@ -80,16 +88,15 @@ shim, fail-closed on refusal/timeout. Builds green. I also added a `replace
 => ../core` to its `go.mod`. **Left uncommitted** — you own that existing repo's
 git; review and commit if you want it. Nothing pushed.
 
-## Next steps (the "attach eBPF easily" ask + the gate to public)
+## Next steps
 
-1. **Loader in core** (cilium/ebpf, cached): load the verified objects, attach
-   the LSM links + tracepoints, share the maps, populate the policy maps. This is
-   the "attach easily" piece and it unblocks the behavioral tests. (The combined
-   single-object link needs either a single TU or the loader sharing maps; the
-   loader path is cleaner.)
-2. **Behavioral attach-tests** (TESTPLAN.md) on a clean box: prove C1/C2/C3 and
-   the bypasses are actually denied, not just verifier-valid.
+1. ~~Loader in core~~ **DONE** — `loader/` loads, shares maps, attaches, pumps
+   events; `enforce` vs `observe` both exercised.
+2. ~~Behavioral attach-tests~~ **DONE on 6.12 + 7.0** — 19 cases green
+   (`docs/TESTMATRIX.md`). Remaining before a public tag: **widen the kernel
+   matrix** (6.1 / 6.6 LTS), add the **io_uring behavioral driver** (liburing),
+   and the userns/persistence cases.
 3. **Finish aauth-go + human-gate wiring** in `interposed` (WIRING.md).
-4. **Decide license + repo name.** Then, and only then, a public tag.
+4. **Public tag** — only after the full matrix is green. The gate holds.
 
 Commits: `git -C core log --oneline`, `git -C core-stack log --oneline`. All local.
