@@ -30,6 +30,7 @@ func runCmd(args []string) int {
 	var (
 		observe = fs.Bool("observe", false, "OBSERVE posture: record would-denies, block nothing")
 		pid     = fs.Int("pid", 0, "attach to an already-running process tree by pid, instead of spawning a command")
+		approve = fs.Bool("approve", true, "on an unknown (quarantined) binary, prompt to allow/deny on the terminal; off, or no terminal, holds it")
 	)
 	fs.Usage = func() {
 		fmt.Fprint(os.Stderr, `usage:
@@ -39,9 +40,12 @@ func runCmd(args []string) int {
 flags:
   --observe        record-only posture (block nothing)
   --pid <pid>      attach to an existing tree instead of spawning
+  --approve        prompt allow/deny on an unknown binary (default on; needs a
+                   terminal). Off, or no terminal: unknown binaries are held.
 
 Allowed binaries run; denied binaries are blocked; an unknown binary is
-quarantined (blocked, recorded, held). Audit is JSON on stdout; the run log is
+quarantined (blocked, recorded, held) -- or, with --approve on a terminal,
+resolved by a basic allow/deny prompt. Audit is JSON on stdout; the run log is
 on stderr.
 `)
 	}
@@ -100,8 +104,41 @@ on stderr.
 		fmt.Fprintf(os.Stderr, "interposed run: program policy: %v\n", err)
 		return 1
 	}
-	for _, r := range deferred {
-		fmt.Fprintf(os.Stderr, "interposed run: note: egress rule needs name/CIDR resolution, not programmed: %+v\n", r)
+	if len(deferred) > 0 {
+		// Resolve-at-load: program the current addresses of every host rule.
+		// Wildcards come back unresolvable by design; they are covered below
+		// by the DNS observer (allow) and the SNI deny set (deny).
+		_, failed, err := ld.ResolveAndProgram(deferred, nil)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "interposed run: program host rules: %v\n", err)
+			return 1
+		}
+		for _, r := range failed {
+			fmt.Fprintf(os.Stderr, "interposed run: warning: egress host %q did not resolve; rule not programmed (unreachable under default-deny)\n", r.Host)
+		}
+		// Every ALLOWED name also feeds the in-kernel DNS observer, so the
+		// addresses a watched process actually resolves are learned as they
+		// appear: wildcards become enforceable and TTL churn needs no
+		// userspace refresh. A wildcard DENY has no kernel form (there is no
+		// address set to deny); it is enforced at the policy decision layer
+		// (DecideEgress/DecideURL), so say so rather than stay silent.
+		for _, r := range deferred {
+			switch r.Action {
+			case policy.Allow:
+				if err := ld.AllowName(r.Host); err != nil {
+					fmt.Fprintf(os.Stderr, "interposed run: warning: observer pattern %q: %v\n", r.Host, err)
+				}
+			case policy.Deny:
+				// Deny names also land in the SNI deny set: exact names gain
+				// depth beyond their resolved addresses (shared-CDN case),
+				// and a wildcard deny - which has no address set at all -
+				// becomes kernel-enforceable at the TLS layer (best-effort:
+				// ECH/QUIC bypass it; the address floor is the backstop).
+				if err := ld.DenySNI(r.Host); err != nil {
+					fmt.Fprintf(os.Stderr, "interposed run: warning: sni deny %q: %v\n", r.Host, err)
+				}
+			}
+		}
 	}
 
 	deny := map[enforcer.FileID]bool{}
@@ -120,6 +157,17 @@ on stderr.
 		Sink:    defaults.NewOCSFSink(os.Stdout),
 		Status:  os.Stderr,
 		Resolve: compile.StatResolver,
+	}
+	// Basic approval (the open-core moat): on an unknown binary, prompt to
+	// allow/deny on the terminal. Only in enforce posture (observe holds
+	// nothing) and only when stdin is a real terminal; otherwise the unknown
+	// stays quarantined (held), which is the safe non-interactive default.
+	if *approve && !obs {
+		if isTerminal(os.Stdin) {
+			cfg.Gate = newPromptGate(os.Stdin, os.Stderr)
+		} else {
+			fmt.Fprintln(os.Stderr, "interposed run: --approve set but stdin is not a terminal; unknown binaries are held (quarantined)")
+		}
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

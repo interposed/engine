@@ -9,19 +9,28 @@
 //
 // Dispositions the runner records:
 //   - allow       the binary is in the policy allow list (a watched allowed exec
-//     does not even emit; the kernel returns before that).
-//   - deny        the binary is in the policy deny list; the kernel refused it.
+//     does not even emit; the kernel returns before that), OR an unknown binary
+//     a basic approval let through (see below).
+//   - deny        the binary is in the policy deny list; the kernel refused it,
+//     OR a basic approval refused an unknown binary.
 //   - quarantine  an unknown binary -- not in allow or deny -- a watched process
-//     attempted. The kernel refused it fail-closed and it is held,
-//     pending resolution.
+//     attempted, with no approval gate wired. The kernel refused it fail-closed
+//     and it is held, pending resolution.
 //
-// Resolving a quarantined item is a separate layer, NOT in the open core. An
-// actor (a human or, later, an agent) resolves it with allow / deny / escalate:
-// allow and deny mutate the policy when the actor is authorized to write it (a
-// one-time decision otherwise); escalate delegates it to another decision-maker
-// and never mutates policy. That layer rides the identity plane (aauth-go
-// delegation); the open core carries the enforcement floor, the quarantine
-// state, and the audit records that layer consumes.
+// Basic approval (the open-core moat): if a Config.Gate is wired, an unknown
+// (quarantine) binary is resolved in-session by a plain allow/deny prompt -- a
+// y/n in the CLI, a button in a UI -- via the seam.ApprovalGate contract. An
+// approval calls Backend.AllowExec on the inode so the agent's RETRY runs (the
+// kernel already blocked the first attempt fail-closed; a decision on a human
+// cannot un-block a syscall already returned); a refusal, timeout, or error is
+// a deny (fail-closed). No gate wired -> the item stays quarantined, held. This
+// is intentionally basic: no PIN, no hardware ceremony, no identity, no
+// multi-user, no escalation. Those (a hardware consent ceremony, an authority
+// check that makes a decision permanent by writing policy, and escalate --
+// delegating the decision to another enrolled decision-maker) ride the identity
+// plane and live in the composed (proprietary) stack, not here. The open core
+// carries the enforcement floor, the quarantine state, the basic approval, and
+// the audit records a richer layer consumes.
 //
 // Scope: machine-level. The runner keys on the watched-pid set and carries no
 // per-agent identity. Per-identity (agent-level) policy arrives with the aauth
@@ -78,6 +87,14 @@ type Config struct {
 	// Resolve maps a path to its inode identity (compile.StatResolver in the
 	// CLI; a fake in tests).
 	Resolve func(string) (enforcer.FileID, error)
+	// Gate, when non-nil, resolves a quarantined (unknown) exec with a basic
+	// allow/deny approval -- the open-core moat. It is consulted ONLY for the
+	// quarantine case (never for a policy allow or deny, which are already
+	// decided). An approval allows the inode (so a retry runs) and records
+	// DispAllow; a refusal/timeout/error records DispDeny (fail-closed). Nil
+	// keeps the item quarantined and held. The reference gate is a TTY y/n
+	// prompt; a hardware/identity-aware gate plugs in at a higher tier.
+	Gate seam.ApprovalGate
 }
 
 func (c Config) withDefaults() (Config, error) {
@@ -208,11 +225,41 @@ func (c Config) handle(ctx context.Context, ev *enforcer.Event) {
 			ev.Disposition = enforcer.DispDeny
 			c.logf("deny       exec pid=%d %s\n", ev.PID, ev.Target)
 		default:
-			ev.Disposition = enforcer.DispQuarantine
-			c.logf("quarantine exec pid=%d %s (unknown: blocked, held pending resolution)\n", ev.PID, ev.Target)
+			ev.Disposition = c.resolveUnknown(ctx, ev)
 		}
 	}
 	_ = c.Sink.Emit(ctx, ev)
+}
+
+// resolveUnknown handles a quarantine (unknown binary) exec. With no gate wired
+// it stays quarantined and held. With a basic-approval gate wired, it asks for a
+// plain allow/deny: an approval promotes the inode to allowed (so the agent's
+// retry runs) and records allow; a refusal, timeout, or error is a deny
+// (fail-closed). This is the open-core moat -- no identity, no escalation.
+func (c Config) resolveUnknown(ctx context.Context, ev *enforcer.Event) enforcer.Disposition {
+	if c.Gate == nil {
+		c.logf("quarantine exec pid=%d %s (unknown: blocked, held pending resolution)\n", ev.PID, ev.Target)
+		return enforcer.DispQuarantine
+	}
+	dec, err := c.Gate.Decide(ctx, seam.ApprovalRequest{
+		Principal: seam.Anonymous(ev.PID),
+		Kind:      ev.Kind,
+		Target:    ev.Target,
+		Reason:    "unknown binary: not in the allow or deny list",
+	})
+	if err != nil || dec != enforcer.DecisionAllow {
+		// A refused, timed-out, or errored ceremony is a deny. Fail-closed.
+		c.logf("deny       exec pid=%d %s (approval declined)\n", ev.PID, ev.Target)
+		return enforcer.DispDeny
+	}
+	if err := c.Backend.AllowExec(ev.FileID); err != nil {
+		// Approved, but the grant did not take: keep it blocked rather than
+		// claim an allow we could not apply.
+		c.logf("deny       exec pid=%d %s (approved, but allow-exec failed: %v)\n", ev.PID, ev.Target, err)
+		return enforcer.DispDeny
+	}
+	c.logf("allow      exec pid=%d %s (approved; inode now allowed, retry will run)\n", ev.PID, ev.Target)
+	return enforcer.DispAllow
 }
 
 // outcome is how an exec event is treated.

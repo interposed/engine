@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/interposed/core/enforcer"
+	"github.com/interposed/core/seam"
 )
 
 // captureSink records the events (with their disposition) it was handed.
@@ -101,6 +102,78 @@ func TestNonExecIsAuditedNotClassified(t *testing.T) {
 	}
 	if sink.evs[0].Disposition != "" {
 		t.Fatalf("non-exec event got a disposition %q; runner v1 classifies exec only", sink.evs[0].Disposition)
+	}
+}
+
+// fakeGate is a basic-approval gate with a fixed verdict, for driving the
+// runner's quarantine-resolution branch without a terminal.
+type fakeGate struct {
+	decision enforcer.Decision
+	err      error
+	calls    int
+}
+
+func (g *fakeGate) Decide(context.Context, seam.ApprovalRequest) (enforcer.Decision, error) {
+	g.calls++
+	return g.decision, g.err
+}
+
+func TestApprovedQuarantineAllowsInodeAndRecordsAllow(t *testing.T) {
+	c, n, sink := testConfig(t, false, nil)
+	g := &fakeGate{decision: enforcer.DecisionAllow}
+	c.Gate = g
+	id := enforcer.FileID{Dev: 1, Ino: 20}
+	c.handle(context.Background(), execEvent(id.Dev, id.Ino, "/usr/bin/curl"))
+
+	if g.calls != 1 {
+		t.Fatalf("gate consulted %d times, want 1", g.calls)
+	}
+	if sink.evs[0].Disposition != enforcer.DispAllow {
+		t.Fatalf("disposition = %q, want allow", sink.evs[0].Disposition)
+	}
+	if !n.Allowed(id) {
+		t.Fatal("an approved unknown binary must have its inode allowed (so the retry runs)")
+	}
+}
+
+func TestRefusedQuarantineRecordsDenyAndAllowsNothing(t *testing.T) {
+	c, n, sink := testConfig(t, false, nil)
+	c.Gate = &fakeGate{decision: enforcer.DecisionDeny}
+	id := enforcer.FileID{Dev: 1, Ino: 21}
+	c.handle(context.Background(), execEvent(id.Dev, id.Ino, "/usr/bin/nc"))
+
+	if sink.evs[0].Disposition != enforcer.DispDeny {
+		t.Fatalf("disposition = %q, want deny", sink.evs[0].Disposition)
+	}
+	if n.Allowed(id) {
+		t.Fatal("a refused approval must not allow the inode")
+	}
+}
+
+func TestGateErrorIsFailClosed(t *testing.T) {
+	c, n, sink := testConfig(t, false, nil)
+	c.Gate = &fakeGate{decision: enforcer.DecisionAllow, err: context.DeadlineExceeded}
+	id := enforcer.FileID{Dev: 1, Ino: 22}
+	c.handle(context.Background(), execEvent(id.Dev, id.Ino, "/bin/sh"))
+
+	if sink.evs[0].Disposition != enforcer.DispDeny {
+		t.Fatalf("disposition = %q, want deny on a gate error (fail-closed)", sink.evs[0].Disposition)
+	}
+	if n.Allowed(id) {
+		t.Fatal("a gate error must never allow the inode")
+	}
+}
+
+func TestObserveNeverConsultsGate(t *testing.T) {
+	c, _, sink := testConfig(t, true /* observe */, nil)
+	g := &fakeGate{decision: enforcer.DecisionAllow}
+	c.Gate = g
+	c.handle(context.Background(), execEvent(1, 20, "/usr/bin/curl"))
+	if g.calls != 0 {
+		t.Fatalf("observe posture consulted the gate %d times, want 0 (observe holds nothing)", g.calls)
+	}
+	if sink.evs[0].Disposition != enforcer.DispObserve {
+		t.Fatalf("disposition = %q, want observe", sink.evs[0].Disposition)
 	}
 }
 
