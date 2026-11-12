@@ -138,6 +138,13 @@ static int do_truncate(const char *path) {
 	return is_blocked(e) ? BLOCKED : OK;
 }
 
+static int do_unlink(const char *path) {
+	int r = unlink(path);
+	int e = errno;
+	if (r == 0) return OK;
+	return is_blocked(e) ? BLOCKED : OK;
+}
+
 static int do_kill(const char *pidstr) {
 	pid_t target = (pid_t)atoi(pidstr);
 	int r = kill(target, SIGTERM);
@@ -216,6 +223,125 @@ static int do_unixdgram(const char *path) {
 	close(fd);
 	if (r >= 0) return OK;
 	return is_blocked(e) ? BLOCKED : OK;
+}
+
+// A2b-2: the DNS-observer driver. Binds a UDP socket on loopback and writes
+// its port to portfile BEFORE the self-stop, so the parent can craft a "DNS
+// response" at that port (it queues on the socket while we are stopped), watch
+// us, and resume. We then recvfrom (the in-kernel observer parses what we
+// received) and finally attempt the gated connect. The early SIGSTOP in main
+// is skipped for this action; the stop happens here, after the bind.
+static int do_dns_connect(const char *portfile, const char *ip, const char *port) {
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	if (fd < 0) return USAGE;
+	struct sockaddr_in sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sin_family = AF_INET;
+	sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	sa.sin_port = 0;
+	if (bind(fd, (struct sockaddr *)&sa, sizeof(sa))) { close(fd); return USAGE; }
+	socklen_t sl = sizeof(sa);
+	if (getsockname(fd, (struct sockaddr *)&sa, &sl)) { close(fd); return USAGE; }
+	FILE *f = fopen(portfile, "w");
+	if (!f) { close(fd); return USAGE; }
+	fprintf(f, "%d", ntohs(sa.sin_port));
+	fclose(f);
+
+	raise(SIGSTOP); // parent: watch us, program names, queue the response
+
+	struct timeval tv = { 5, 0 };
+	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	char buf[1024];
+	struct sockaddr_in src;
+	socklen_t srcl = sizeof(src);
+	ssize_t r = recvfrom(fd, buf, sizeof(buf), 0, (struct sockaddr *)&src, &srcl);
+	close(fd);
+	if (r < 0) return INCONCLUSIVE; // no datagram arrived: cannot judge
+	return do_connect(ip, port);
+}
+
+// SNI deny: connect (must be allowed), then send a minimal TLS ClientHello
+// naming `host` in its server_name extension. Reports whether the SEND was
+// blocked - the connection itself is expected to open.
+static int do_sni_send(const char *ip, const char *port, const char *host) {
+	struct sockaddr_in sa;
+	if (fill_v4(&sa, ip, port)) return USAGE;
+	int fd = socket(AF_INET, SOCK_STREAM, 0);
+	if (fd < 0) return is_blocked(errno) ? BLOCKED : OK;
+	if (connect(fd, (struct sockaddr *)&sa, sizeof(sa))) {
+		close(fd);
+		return INCONCLUSIVE; // the connect must pass; only the send is under test
+	}
+	size_t hl = strlen(host);
+	if (hl > 200) { close(fd); return USAGE; }
+	unsigned char ch[512];
+	size_t sni_ext = 2 + 1 + 2 + hl;   // list len + type + name len + name
+	size_t ext_total = 4 + sni_ext;    // ext type + ext len + sni
+	size_t hs_body = 2 + 32 + 1 + 4 + 1 + 1 + 2 + ext_total; // ver+random+sid+ciphers+comp+extlen
+	size_t rec_len = 4 + hs_body;      // handshake header + body
+	size_t off = 0;
+	ch[off++] = 0x16; ch[off++] = 0x03; ch[off++] = 0x01;      // record: handshake, TLS1.0
+	ch[off++] = (rec_len >> 8) & 0xff; ch[off++] = rec_len & 0xff;
+	ch[off++] = 0x01;                                          // ClientHello
+	ch[off++] = (hs_body >> 16) & 0xff; ch[off++] = (hs_body >> 8) & 0xff; ch[off++] = hs_body & 0xff;
+	ch[off++] = 0x03; ch[off++] = 0x03;                        // client version TLS1.2
+	memset(ch + off, 0x42, 32); off += 32;                     // random
+	ch[off++] = 0x00;                                          // session id len
+	ch[off++] = 0x00; ch[off++] = 0x02;                        // cipher suites len
+	ch[off++] = 0x13; ch[off++] = 0x01;                        // TLS_AES_128_GCM_SHA256
+	ch[off++] = 0x01; ch[off++] = 0x00;                        // compression: 1, null
+	ch[off++] = (ext_total >> 8) & 0xff; ch[off++] = ext_total & 0xff;
+	ch[off++] = 0x00; ch[off++] = 0x00;                        // ext type: server_name
+	ch[off++] = (sni_ext >> 8) & 0xff; ch[off++] = sni_ext & 0xff;
+	ch[off++] = ((sni_ext - 2) >> 8) & 0xff; ch[off++] = (sni_ext - 2) & 0xff; // list len
+	ch[off++] = 0x00;                                          // name type: host_name
+	ch[off++] = (hl >> 8) & 0xff; ch[off++] = hl & 0xff;
+	memcpy(ch + off, host, hl); off += hl;
+	ssize_t r = send(fd, ch, off, 0);
+	int e = errno;
+	close(fd);
+	if (r >= 0) return OK;
+	return is_blocked(e) ? BLOCKED : OK;
+}
+
+// SCM_RIGHTS receive: connect to the test's unix socket and try to receive one
+// fd. OK = the fd arrived; BLOCKED = the kernel stripped it (file_receive
+// denied: data arrives flagged MSG_CTRUNC, or recvmsg itself EPERMs).
+static int do_fdrecv(const char *path) {
+	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	if (fd < 0) return USAGE;
+	struct sockaddr_un un;
+	memset(&un, 0, sizeof(un));
+	un.sun_family = AF_UNIX;
+	strncpy(un.sun_path, path, sizeof(un.sun_path) - 1);
+	if (connect(fd, (struct sockaddr *)&un, sizeof(un))) { close(fd); return INCONCLUSIVE; }
+	struct timeval tv = { 5, 0 };
+	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	char data[1];
+	char ctrl[CMSG_SPACE(sizeof(int))];
+	struct iovec iov = { data, sizeof(data) };
+	struct msghdr mh;
+	memset(&mh, 0, sizeof(mh));
+	mh.msg_iov = &iov;
+	mh.msg_iovlen = 1;
+	mh.msg_control = ctrl;
+	mh.msg_controllen = sizeof(ctrl);
+	ssize_t r = recvmsg(fd, &mh, 0);
+	int e = errno;
+	if (r < 0) { close(fd); return is_blocked(e) ? BLOCKED : INCONCLUSIVE; }
+	for (struct cmsghdr *c = CMSG_FIRSTHDR(&mh); c; c = CMSG_NXTHDR(&mh, c)) {
+		if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS &&
+		    c->cmsg_len >= CMSG_LEN(sizeof(int))) {
+			int got;
+			memcpy(&got, CMSG_DATA(c), sizeof(got));
+			close(got);
+			close(fd);
+			return OK;
+		}
+	}
+	close(fd);
+	// Data arrived but the fd was stripped: the receive was gated.
+	return (mh.msg_flags & MSG_CTRUNC) ? BLOCKED : INCONCLUSIVE;
 }
 
 // ---- minimal raw io_uring (no liburing dependency) --------------------------
@@ -319,7 +445,9 @@ int main(int argc, char **argv) {
 		return USAGE;
 	}
 	// Pause so the parent can watch us / program a rule with no race.
-	if (!getenv("NO_STOP"))
+	// dns-connect stops later, after it has bound its socket and reported the
+	// port (see do_dns_connect).
+	if (!getenv("NO_STOP") && strcmp(argv[1], "dns-connect"))
 		raise(SIGSTOP);
 
 	const char *act = argv[1];
@@ -333,12 +461,16 @@ int main(int argc, char **argv) {
 	if (!strcmp(act, "link") && argc == 4) return do_link(argv[2], argv[3]);
 	if (!strcmp(act, "rename") && argc == 4) return do_rename(argv[2], argv[3]);
 	if (!strcmp(act, "truncate") && argc == 3) return do_truncate(argv[2]);
+	if (!strcmp(act, "unlink") && argc == 3) return do_unlink(argv[2]);
 	if (!strcmp(act, "kill") && argc == 3) return do_kill(argv[2]);
 	if (!strcmp(act, "thread-connect") && argc == 4) return do_thread_connect(argv[2], argv[3]);
 	if (!strcmp(act, "dblfork-connect") && argc == 4) return do_dblfork_connect(argv[2], argv[3]);
 	if (!strcmp(act, "netlink") && argc == 3) return do_netlink(argv[2], NULL);
 	if (!strcmp(act, "netlink") && argc == 4) return do_netlink(argv[2], argv[3]);
 	if (!strcmp(act, "unixdgram") && argc == 3) return do_unixdgram(argv[2]);
+	if (!strcmp(act, "dns-connect") && argc == 5) return do_dns_connect(argv[2], argv[3], argv[4]);
+	if (!strcmp(act, "sni-send") && argc == 5) return do_sni_send(argv[2], argv[3], argv[4]);
+	if (!strcmp(act, "fdrecv") && argc == 3) return do_fdrecv(argv[2]);
 	if (!strcmp(act, "iouring-connect") && argc == 4) return do_iouring_connect(argv[2], argv[3]);
 	if (!strcmp(act, "iouring-open") && argc == 3) return do_iouring_open(argv[2]);
 

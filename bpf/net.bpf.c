@@ -25,7 +25,8 @@ char LICENSE[] SEC("license") = "GPL";
 #define SOCK_RAW 3
 
 /* egress_verdict: key is family(2) + addr(16, v4 in the low 4 after mapping
- * normalization) + port(2), value is 1 allow / 2 deny. Deny is consulted first.
+ * normalization) + port(2), value is 1 allow / 2 deny / 3 quarantine (held:
+ * denied unless a scoped preauth grant opens it). Deny is consulted first.
  * A plain hash (not LRU) so a flood cannot evict deny entries (M3 sibling). */
 struct egress_key {
 	__u16 family;
@@ -47,6 +48,163 @@ struct {
 	__type(value, __u8);
 } default_egress SEC(".maps");
 
+/* egress_cidr_deny / egress_cidr_allow: longest-prefix address-range rules,
+ * split into a deny trie and an allow trie so a deny is always consulted before
+ * any allow (deny-cannot-be-shadowed, matching policy DecideEgress) regardless
+ * of which prefix is more specific. Keys live in v6 space: a v4 rule a.b.c.d/n
+ * is stored as ::ffff:a.b.c.d/(96+n) (plus its 64:ff9b:: NAT64 form), so one
+ * trie serves both families and reuses the v4-mapped normalization below. Port
+ * is not part of the key - a CIDR rule matches the whole range on any port; a
+ * port-specific rule is an exact host:<ip> entry in egress_verdict. The deny
+ * trie holds both denies (2) and quarantines (3); within it, longest prefix
+ * decides which of the two governs an address. */
+struct cidr_key {
+	__u32 prefixlen;
+	__u8  addr[16];
+};
+struct {
+	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
+	__uint(max_entries, 4096);
+	__type(key, struct cidr_key);
+	__type(value, __u8);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+} egress_cidr_deny SEC(".maps");
+struct {
+	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
+	__uint(max_entries, 4096);
+	__type(key, struct cidr_key);
+	__type(value, __u8);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+} egress_cidr_allow SEC(".maps");
+
+/* egress_learned: the containment allow set - addresses a watched process may
+ * reach because an allowed DNS name resolved to them. Keyed like egress_key but
+ * with port 0: DNS answers an address, not a port, so a learned address is
+ * reachable on any port (an exact port-specific rule stays in egress_verdict).
+ * Populated at runtime - by the userspace resolver today (Loader.LearnIP) and,
+ * in a platform build, by the in-kernel DNS-response observer that parses answers
+ * for allowed names. Consulted as an allow source AFTER the static allow rules,
+ * so an explicit exact or CIDR deny still wins (deny-first). A plain HASH (not
+ * LRU) so an in-kernel writer can update it cheaply and a flood cannot evict
+ * entries; the learned set's lifecycle (TTL expiry, flush on reload) is driven
+ * from userspace. The real anti-exfil value appears with containment: run egress
+ * default-deny and a watched agent can then reach only the addresses its own
+ * allowed-name lookups returned, never a hardcoded exfil IP. */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 65536);
+	__type(key, struct egress_key);
+	__type(value, __u8);
+} egress_learned SEC(".maps");
+
+/* ---- in-kernel DNS-response observer (A2b-2) ----------------------------
+ *
+ * The piece that fills egress_learned automatically: watch the DNS responses a
+ * watched process receives, and when the queried name matches an allowed name
+ * pattern, learn the answer addresses. With egress default-deny this is
+ * containment: the process reaches exactly the addresses its own allowed-name
+ * lookups returned - wildcards (*.example.com) become enforceable, TTL churn
+ * and round-robin pools follow automatically, and a hardcoded raw-IP exfil
+ * address is never learnable.
+ *
+ * Hook choice: fexit on udp_recvmsg/udpv6_recvmsg, NOT cgroup_skb. The recvmsg
+ * exit runs in the receiving task's own context, so the existing watched_pids
+ * model applies unchanged (no cgroup composition in core), and the response
+ * bytes are in the user buffer the kernel just filled. Only the single-buffer
+ * iterator (ITER_UBUF: recvfrom/recv, what glibc, musl and Go resolvers use)
+ * is parsed; any other shape simply learns nothing. Every bail-out in this
+ * observer fails CLOSED: an unparsed response means the address is not
+ * learned and the connection stays blocked, never the reverse.
+ *
+ * Trust & limits, stated honestly:
+ *  - The datagram must come from source port 53 (msg_name, or the connected
+ *    peer). An off-host attacker who can land a spoofed src-53 datagram on the
+ *    resolver socket's 4-tuple can poison the learned set - the classic DNS
+ *    spoofing bar (ephemeral port + txid guessing); this observer trusts the
+ *    resolver path exactly as much as the resolution itself does. A local
+ *    unprivileged process cannot bind port 53 to forge responses.
+ *  - DNS over TCP, DoT and DoH are not observed. Their answers are simply not
+ *    learned: under default-deny such a stack cannot open egress (fail
+ *    closed), and the policy answer is the userspace resolve path or a proxy.
+ *  - Answer addresses are learned when the QUESTION name matches; CNAME chain
+ *    targets in the answer section are covered because their A/AAAA records
+ *    ride in the same response. */
+
+/* dns_allowed_names: name patterns whose resolved addresses may be learned.
+ * Key data is the name lowercased and byte-reversed in an LPM trie - a
+ * reversed prefix is a name suffix, which makes one trie serve both forms:
+ *   exact "example.com"      -> "moc.elpmaxe\0"  (terminator inside the prefix,
+ *                                so it matches the full name and nothing more)
+ *   wildcard "*.example.com" -> "moc.elpmaxe."   (boundary dot, no terminator:
+ *                                matches one-or-more leading labels, and does
+ *                                NOT match the apex, mirroring policy hostMatch)
+ * Queries append the terminator: reversed(name) + '\0'. Written by
+ * Loader.AllowName / DisallowName. */
+#define DNS_NAME_MAX 120
+struct dns_name_key {
+	__u32 prefixlen; /* in bits */
+	__u8  name[DNS_NAME_MAX + 8];
+};
+struct {
+	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
+	__uint(max_entries, 4096);
+	__type(key, struct dns_name_key);
+	__type(value, __u8);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+} dns_allowed_names SEC(".maps");
+
+/* per-CPU scratch for the response bytes and the name work buffers. All of it
+ * lives in map memory rather than on the BPF stack deliberately: the verifier
+ * tracks stack bytes with per-byte precision, so name bytes on the stack make
+ * every loop iteration a distinct verifier state and blow the 1M-instruction
+ * budget; map-value memory is tracked coarsely and the loops verify linearly. */
+#define DNS_SCRATCH 2048 /* power of two: offsets are masked for the verifier */
+struct dns_scratch {
+	__u8 b[DNS_SCRATCH];
+	struct dns_name_key qk;      /* the LPM query being built */
+	__u8 tmp[128];               /* the dotted name, forward order; padded to a
+	                              * power of two so reads can be mask-bounded */
+};
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct dns_scratch);
+} dns_scratch_buf SEC(".maps");
+
+/* sni_denied_names: TLS server-name patterns a watched process may not send a
+ * ClientHello for. Same reversed-name encoding as dns_allowed_names (exact
+ * with terminator, wildcard with boundary dot), value 2 = deny. DENY-ONLY by
+ * design: SNI is a client-asserted plaintext field, so denying by it is sound
+ * best-effort hardening (an honest TLS stack names its real peer), while
+ * allowing by it would let any process claim an allowed name - the allow
+ * side of egress stays with addresses and DNS observation. Documented
+ * bypasses: ECH (encrypted ClientHello) and QUIC are not parsed; the L4
+ * deny-first floor (exact/CIDR denies, default-deny) remains the backstop. */
+struct {
+	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
+	__uint(max_entries, 4096);
+	__type(key, struct dns_name_key);
+	__type(value, __u8);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+} sni_denied_names SEC(".maps");
+
+/* Separate scratch from the DNS observer's: BPF programs are preemptible, so
+ * a sendmsg hook and a recvmsg fexit on the same CPU must not share a work
+ * buffer mid-parse. */
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct dns_scratch);
+} sni_scratch_buf SEC(".maps");
+
+#define DNS_MAX_LABELS 20
+#define DNS_MAX_ANSWERS 16
+#define DNS_TYPE_A 1
+#define DNS_TYPE_AAAA 28
+#define MSG_ERRQUEUE_FLAG 0x2000
+
 static __always_inline __u8 watched_val(__u32 tgid)
 {
 	__u8 *w = bpf_map_lookup_elem(&watched_pids, &tgid);
@@ -54,8 +212,9 @@ static __always_inline __u8 watched_val(__u32 tgid)
 }
 
 /* net_verdict: 0 allow, -EPERM deny. Shared by connect and sendmsg. Normalizes
- * a v4-mapped IPv6 address to AF_INET so a mapped form cannot slip the floor. */
-static __always_inline int net_verdict(__u16 family, const __u8 *addr16, __u16 port)
+ * a v4-mapped IPv6 address to AF_INET so a mapped form cannot slip the floor.
+ * tgid is the acting task, for the scoped-approval (preauth) lookup. */
+static __always_inline int net_verdict(__u32 tgid, __u16 family, const __u8 *addr16, __u16 port)
 {
 	struct egress_key k = {};
 	k.port = port;
@@ -80,11 +239,89 @@ static __always_inline int net_verdict(__u16 family, const __u8 *addr16, __u16 p
 
 lookup:
 	{
-		/* deny first */
+		/* Infra floor: a watched process may never reach the link-local range,
+		 * regardless of the configured egress default OR an explicit allow rule.
+		 *
+		 * 169.254.169.254 is the cloud-metadata endpoint that AWS, GCP, Azure,
+		 * OpenStack and DigitalOcean all expose at that one magic address;
+		 * reaching it is how a server-side request forgery (SSRF) in an agent
+		 * turns into theft of instance credentials / IAM tokens. We do NOT pin a
+		 * single vendor IP: we deny the whole RFC 3927 link-local block
+		 * 169.254.0.0/16 (v4) and fe80::/10 (v6). Neither is globally routable or
+		 * DNS-assigned, so a governed agent has no legitimate reason to dial it,
+		 * and the metadata address is only the most notorious member of the range.
+		 *
+		 * Checked before the configurable verdict so a loose default-allow policy
+		 * cannot be a path to it. Deliberately NOT extended to RFC1918 / v6 ULA,
+		 * which legitimate local traffic uses and which belong in explicit policy,
+		 * not core's floor. The connect/sendmsg caller routes this through
+		 * observe_on(), so in observe mode it is recorded and allowed like any
+		 * other deny. */
+		if (k.family == AF_INET && k.addr[0] == 169 && k.addr[1] == 254)
+			return -EPERM;
+		if (k.family == AF_INET6 && k.addr[0] == 0xfe && (k.addr[1] & 0xc0) == 0x80)
+			return -EPERM;
+
+		/* Build the v6-space LPM query once: a v4 address is matched as its
+		 * ::ffff:a.b.c.d form so one pair of tries covers both families. */
+		struct cidr_key q = {};
+		q.prefixlen = 128;
+		if (k.family == AF_INET) {
+			q.addr[10] = 0xff;
+			q.addr[11] = 0xff;
+			__builtin_memcpy(q.addr + 12, k.addr, 4);
+		} else {
+			__builtin_memcpy(q.addr, k.addr, 16);
+		}
+
+		/* Deny sources first (exact, then CIDR), so a deny can never be
+		 * shadowed by a more specific or later allow. */
 		__u8 *v = bpf_map_lookup_elem(&egress_verdict, &k);
 		if (v && *v == 2)
 			return -EPERM;
+		__u8 *cd = bpf_map_lookup_elem(&egress_cidr_deny, &q);
+		if (cd && *cd == 2)
+			return -EPERM;
+
+		/* Quarantine (3): held pending approval - a deny that only a scoped
+		 * TTL grant (preauth) opens. Ranked below the written denies above
+		 * (a deny is absolute) and above every allow source below, so an
+		 * allow rule, the learned set, or a default-allow can never open a
+		 * quarantined address. Quarantine CIDRs live in the deny trie;
+		 * longest prefix decides between a 2 and a 3 there, mirroring the
+		 * file-path LPM: a narrower quarantine is an approvable carve-out
+		 * inside a broader deny, and a narrower deny is absolute inside a
+		 * quarantined range. */
+		if ((v && *v == 3) || (cd && *cd == 3)) {
+			if (preauth_ok(tgid, EV_CONNECT, port, q.addr))
+				return 0;
+			if (port != 0 && preauth_ok(tgid, EV_CONNECT, 0, q.addr))
+				return 0;
+			return -EPERM;
+		}
+
+		/* Then allow sources (exact, then CIDR, then learned). */
 		if (v && *v == 1)
+			return 0;
+		__u8 *ca = bpf_map_lookup_elem(&egress_cidr_allow, &q);
+		if (ca && *ca == 1)
+			return 0;
+		/* The learned allow set (addresses an allowed DNS name resolved to),
+		 * port-agnostic: same key as egress_verdict with port 0. Checked last
+		 * among allows so every static deny has already had its say. */
+		struct egress_key lk = {};
+		lk.family = k.family;
+		__builtin_memcpy(lk.addr, k.addr, 16);
+		__u8 *le = bpf_map_lookup_elem(&egress_learned, &lk);
+		if (le && *le == 1)
+			return 0;
+		/* Scoped approval (preauth): an allow source like the others, so it
+		 * opens what the default closes but sits BELOW the floor and the
+		 * explicit denies above. Keyed on the v6-space address; a port-0
+		 * grant means any port (second lookup). */
+		if (preauth_ok(tgid, EV_CONNECT, port, q.addr))
+			return 0;
+		if (port != 0 && preauth_ok(tgid, EV_CONNECT, 0, q.addr))
 			return 0;
 	}
 	__u32 z = 0;
@@ -95,7 +332,7 @@ lookup:
 }
 
 /* read (family, addr, port) from a sockaddr and decide. */
-static __always_inline int gate_sockaddr(struct sockaddr *uaddr)
+static __always_inline int gate_sockaddr(__u32 tgid, struct sockaddr *uaddr)
 {
 	if (!uaddr)
 		return 0;
@@ -106,14 +343,14 @@ static __always_inline int gate_sockaddr(struct sockaddr *uaddr)
 		__u32 v4 = BPF_CORE_READ(in, sin_addr.s_addr);
 		__builtin_memcpy(a, &v4, 4);
 		__u16 port = bpf_ntohs(BPF_CORE_READ(in, sin_port));
-		return net_verdict(AF_INET, a, port);
+		return net_verdict(tgid, AF_INET, a, port);
 	}
 	if (family == AF_INET6) {
 		struct sockaddr_in6 *in6 = (struct sockaddr_in6 *)uaddr;
 		__u8 a[16] = {};
 		bpf_core_read(a, 16, &in6->sin6_addr);
 		__u16 port = bpf_ntohs(BPF_CORE_READ(in6, sin6_port));
-		return net_verdict(AF_INET6, a, port);
+		return net_verdict(tgid, AF_INET6, a, port);
 	}
 	return 0; /* non-IP handled by the AF_UNIX path / socket_create */
 }
@@ -127,7 +364,7 @@ int BPF_PROG(core_connect, struct socket *sock, struct sockaddr *address, int ad
 	__u8 w = watched_val(tgid);
 	if (w == 0)
 		return 0;
-	int v = gate_sockaddr(address);
+	int v = gate_sockaddr(tgid, address);
 	if (v != 0) {
 		struct file_id z = {};
 		emit(tgid, EV_CONNECT, z, observe_on(), 0, 0);
@@ -149,7 +386,7 @@ int BPF_PROG(core_sendmsg, struct socket *sock, struct msghdr *msg, int size, in
 	struct sockaddr *name = BPF_CORE_READ(msg, msg_name);
 	if (!name)
 		return 0; /* connected socket: already gated at connect */
-	int v = gate_sockaddr(name);
+	int v = gate_sockaddr(tgid, name);
 	if (v != 0) {
 		struct file_id z = {};
 		emit(tgid, EV_CONNECT, z, observe_on(), 0, 0);
@@ -203,4 +440,448 @@ deny:
 		emit(tgid, EV_SOCKET_CREATE, z, 0, 0, 0);
 	}
 	return -EPERM;
+}
+
+/* ---- DNS observer body (design comment above dns_allowed_names) --------- */
+
+static __always_inline void dns_learn_v4(const __u8 *a)
+{
+	__u8 one = 1;
+	struct egress_key k = {};
+	k.family = AF_INET;
+	__builtin_memcpy(k.addr, a, 4);
+	bpf_map_update_elem(&egress_learned, &k, &one, BPF_ANY);
+	/* NAT64 64:ff9b::a.b.c.d form, mirroring the userspace writer (LearnIP) */
+	struct egress_key k6 = {};
+	k6.family = AF_INET6;
+	k6.addr[1] = 0x64;
+	k6.addr[2] = 0xff;
+	k6.addr[3] = 0x9b;
+	__builtin_memcpy(k6.addr + 12, a, 4);
+	bpf_map_update_elem(&egress_learned, &k6, &one, BPF_ANY);
+}
+
+static __always_inline void dns_learn_v6(const __u8 *a)
+{
+	/* a v4-mapped AAAA (::ffff:a.b.c.d) learns the v4 form, since net_verdict
+	 * normalizes v4-mapped destinations to AF_INET before the lookup. */
+	__u8 mapped = 1;
+	#pragma unroll
+	for (int i = 0; i < 10; i++)
+		if (a[i] != 0)
+			mapped = 0;
+	if (mapped && a[10] == 0xff && a[11] == 0xff) {
+		dns_learn_v4(a + 12);
+		return;
+	}
+	__u8 one = 1;
+	struct egress_key k = {};
+	k.family = AF_INET6;
+	__builtin_memcpy(k.addr, a, 16);
+	bpf_map_update_elem(&egress_learned, &k, &one, BPF_ANY);
+}
+
+/* The parse runs as bpf_loop callbacks: each callback body is verified ONCE
+ * against symbolic loop state, instead of the verifier re-walking every
+ * iteration (and every combination of iterations across phases), which is
+ * what repeatedly exhausted the 1M-instruction budget for the open-coded
+ * loops. State crosses iterations through this ctx. */
+struct dns_parse_ctx {
+	struct dns_scratch *s;
+	__u32 n;       /* bytes available in s->b */
+	__u32 m;       /* name chars written to s->tmp */
+	__u32 off;     /* current wire offset */
+	__u32 ancount; /* answers to parse */
+	__u8 rem;      /* bytes left in the current label */
+	__u8 done;     /* question name terminated cleanly */
+	__u8 fail;     /* malformed: learn nothing */
+};
+
+/* One question-section wire byte per invocation: label lengths become dots,
+ * characters are lowercased into s->tmp. */
+static int dns_qname_byte(__u64 idx, void *ctxp)
+{
+	struct dns_parse_ctx *c = ctxp;
+	struct dns_scratch *s = c->s;
+	__u32 p = 12 + (__u32)idx;
+	if (p >= c->n) {
+		c->fail = 1;
+		return 1;
+	}
+	__u32 pi = p;
+	asm volatile("" : "+r"(pi));
+	__u8 ch = s->b[pi & (DNS_SCRATCH - 1)];
+	if (c->rem == 0) {
+		if (ch == 0) {
+			c->done = 1;
+			c->off = p;
+			return 1;
+		}
+		if (ch & 0xC0) {
+			c->fail = 1; /* compression in the question: not a query echo */
+			return 1;
+		}
+		c->rem = ch;
+		if (c->m != 0) {
+			if (c->m >= DNS_NAME_MAX) {
+				c->fail = 1;
+				return 1;
+			}
+			__u32 mi = c->m;
+			asm volatile("" : "+r"(mi));
+			s->tmp[mi & 0x7f] = '.';
+			c->m++;
+		}
+		return 0;
+	}
+	c->rem--;
+	if (ch >= 'A' && ch <= 'Z')
+		ch += 32;
+	if (c->m >= DNS_NAME_MAX) {
+		c->fail = 1;
+		return 1;
+	}
+	__u32 mi = c->m;
+	asm volatile("" : "+r"(mi));
+	s->tmp[mi & 0x7f] = ch;
+	c->m++;
+	return 0;
+}
+
+/* One reversed-name byte per invocation (see the dns_allowed_names comment
+ * for the encoding). The masks are identities (m <= DNS_NAME_MAX < 128) that
+ * the barrier keeps in the object code so the verifier sees bounded indices. */
+static int dns_rev_byte(__u64 idx, void *ctxp)
+{
+	struct dns_parse_ctx *c = ctxp;
+	__u32 i = (__u32)idx;
+	if (i >= c->m)
+		return 1;
+	__u32 srci = c->m - 1 - i;
+	asm volatile("" : "+r"(srci), "+r"(i));
+	c->s->qk.name[i & 0x7f] = c->s->tmp[srci & 0x7f];
+	return 0;
+}
+
+/* One answer record per invocation. Owner names are handled in the
+ * compressed-pointer form (what every real resolver emits) plus the root
+ * name; an uncompressed owner ends the parse - fail closed, the remaining
+ * answers are simply not learned. */
+static int dns_answer_one(__u64 idx, void *ctxp)
+{
+	struct dns_parse_ctx *c = ctxp;
+	struct dns_scratch *s = c->s;
+	__u32 n = c->n;
+	if ((__u32)idx >= c->ancount)
+		return 1;
+	__u32 off = c->off;
+	if (off >= n || n > DNS_SCRATCH)
+		return 1;
+	__u32 oi = off;
+	asm volatile("" : "+r"(oi));
+	__u8 c0 = s->b[oi & (DNS_SCRATCH - 1)];
+	if ((c0 & 0xC0) == 0xC0)
+		off += 2;
+	else if (c0 == 0)
+		off += 1;
+	else
+		return 1;
+	if (off + 10 > n)
+		return 1;
+	__u32 o0 = off, o1 = off + 1, o8 = off + 8, o9 = off + 9;
+	asm volatile("" : "+r"(o0), "+r"(o1), "+r"(o8), "+r"(o9));
+	__u16 rtype = ((__u16)s->b[o0 & (DNS_SCRATCH - 1)] << 8) |
+		      s->b[o1 & (DNS_SCRATCH - 1)];
+	__u16 rdlen = ((__u16)s->b[o8 & (DNS_SCRATCH - 1)] << 8) |
+		      s->b[o9 & (DNS_SCRATCH - 1)];
+	off += 10;
+	if (rdlen > DNS_SCRATCH)
+		return 1;
+	if (off + rdlen > n)
+		return 1;
+	__u32 ro = off;
+	asm volatile("" : "+r"(ro));
+	ro &= (DNS_SCRATCH - 1);
+	if (rtype == DNS_TYPE_A && rdlen == 4 && ro <= DNS_SCRATCH - 4)
+		dns_learn_v4(&s->b[ro]);
+	else if (rtype == DNS_TYPE_AAAA && rdlen == 16 && ro <= DNS_SCRATCH - 16)
+		dns_learn_v6(&s->b[ro]);
+	c->off = off + rdlen;
+	return 0;
+}
+
+static __always_inline int dns_observe(struct sock *sk, struct msghdr *msg,
+				       int flags, int ret)
+{
+	/* 12-byte header + the smallest possible question (1-char name). */
+	if (ret < 17 || !msg)
+		return 0;
+	if (flags & MSG_ERRQUEUE_FLAG)
+		return 0;
+	__u32 tgid = bpf_get_current_pid_tgid() >> 32;
+	if (watched_val(tgid) == 0)
+		return 0;
+
+	/* Only datagrams from a nameserver port (see the trust note above). The
+	 * source is msg_name (filled by udp_recvmsg; sockaddr_in and sockaddr_in6
+	 * share the family+port head) or, on a connected socket, the peer port. */
+	__u16 sport = 0;
+	void *mname = BPF_CORE_READ(msg, msg_name);
+	if (mname) {
+		struct {
+			__u16 fam;
+			__u16 port;
+		} ahdr;
+		if (bpf_probe_read_kernel(&ahdr, sizeof(ahdr), mname))
+			return 0;
+		sport = bpf_ntohs(ahdr.port);
+	} else {
+		sport = bpf_ntohs(BPF_CORE_READ(sk, __sk_common.skc_dport));
+	}
+	if (sport != 53)
+		return 0;
+
+	/* The response bytes are in the user buffer the kernel just filled. Only
+	 * the single-buffer iterator is handled; anything else learns nothing. */
+	if (!bpf_core_enum_value_exists(enum iter_type, ITER_UBUF))
+		return 0;
+	if (BPF_CORE_READ(msg, msg_iter.iter_type) !=
+	    bpf_core_enum_value(enum iter_type, ITER_UBUF))
+		return 0;
+	void *ubuf = BPF_CORE_READ(msg, msg_iter.ubuf);
+	if (!ubuf)
+		return 0;
+
+	__u32 z = 0;
+	struct dns_scratch *s = bpf_map_lookup_elem(&dns_scratch_buf, &z);
+	if (!s)
+		return 0;
+	__u32 n = (__u32)ret;
+	if (n > DNS_SCRATCH)
+		n = DNS_SCRATCH;
+	if (bpf_probe_read_user(s->b, n, ubuf))
+		return 0;
+
+	/* A response to a single question: QR set, opcode QUERY, rcode NOERROR. */
+	if ((s->b[2] & 0x80) == 0 || (s->b[2] & 0x78) != 0)
+		return 0;
+	if ((s->b[3] & 0x0f) != 0)
+		return 0;
+	if (s->b[4] != 0 || s->b[5] != 1)
+		return 0;
+	__u32 ancount = ((__u32)s->b[6] << 8) | s->b[7];
+	if (ancount == 0)
+		return 0;
+
+	/* Extract the queried name (dotted, lowercased, bounded), build the
+	 * reversed LPM query, match it, then learn the answers - each phase a
+	 * bpf_loop (see dns_parse_ctx above for why). */
+	struct dns_parse_ctx pc = {};
+	pc.s = s;
+	pc.n = n;
+	bpf_loop(DNS_NAME_MAX + 2, dns_qname_byte, &pc, 0);
+	if (pc.fail || !pc.done || pc.m == 0 || pc.m > DNS_NAME_MAX)
+		return 0;
+
+	__builtin_memset(&s->qk, 0, sizeof(s->qk));
+	bpf_loop(128, dns_rev_byte, &pc, 0);
+	s->qk.prefixlen = (pc.m + 1) * 8;
+	__u8 *nv = bpf_map_lookup_elem(&dns_allowed_names, &s->qk);
+	if (!nv || *nv != 1)
+		return 0;
+
+	/* pc.off sits at the question terminator: skip it + QTYPE + QCLASS. */
+	pc.off += 5;
+	pc.ancount = ancount;
+	bpf_loop(DNS_MAX_ANSWERS, dns_answer_one, &pc, 0);
+	return 0;
+}
+
+SEC("fexit/udp_recvmsg")
+int BPF_PROG(core_dns_udp4, struct sock *sk, struct msghdr *msg, size_t len,
+	     int flags, int *addr_len, int ret)
+{
+	return dns_observe(sk, msg, flags, ret);
+}
+
+SEC("fexit/udpv6_recvmsg")
+int BPF_PROG(core_dns_udp6, struct sock *sk, struct msghdr *msg, size_t len,
+	     int flags, int *addr_len, int ret)
+{
+	return dns_observe(sk, msg, flags, ret);
+}
+
+/* ---- TLS SNI deny (design comment above sni_denied_names) ---------------- */
+
+struct sni_parse_ctx {
+	struct dns_scratch *s;
+	__u32 n;       /* bytes available */
+	__u32 off;     /* extension walker position */
+	__u32 end;     /* end of the extensions block */
+	__u32 sni_off; /* found server_name bytes */
+	__u32 sni_len;
+	__u32 m;       /* chars copied to tmp */
+};
+
+/* One ClientHello extension per invocation; stops at server_name (type 0). */
+static int sni_ext_one(__u64 idx, void *ctxp)
+{
+	struct sni_parse_ctx *c = ctxp;
+	struct dns_scratch *s = c->s;
+	__u32 off = c->off;
+	if (off + 4 > c->end || off + 4 > c->n)
+		return 1;
+	__u32 o0 = off, o1 = off + 1, o2 = off + 2, o3 = off + 3;
+	asm volatile("" : "+r"(o0), "+r"(o1), "+r"(o2), "+r"(o3));
+	__u16 etype = ((__u16)s->b[o0 & (DNS_SCRATCH - 1)] << 8) |
+		      s->b[o1 & (DNS_SCRATCH - 1)];
+	__u16 elen = ((__u16)s->b[o2 & (DNS_SCRATCH - 1)] << 8) |
+		     s->b[o3 & (DNS_SCRATCH - 1)];
+	off += 4;
+	if (etype == 0) {
+		/* server_name: 2B list length, 1B name type (0 = host_name),
+		 * 2B name length, then the name itself. */
+		if (off + 5 > c->n)
+			return 1;
+		__u32 t2 = off + 2, l3 = off + 3, l4 = off + 4;
+		asm volatile("" : "+r"(t2), "+r"(l3), "+r"(l4));
+		if (s->b[t2 & (DNS_SCRATCH - 1)] != 0)
+			return 1;
+		c->sni_len = ((__u32)s->b[l3 & (DNS_SCRATCH - 1)] << 8) |
+			     s->b[l4 & (DNS_SCRATCH - 1)];
+		c->sni_off = off + 5;
+		return 1;
+	}
+	c->off = off + elen;
+	return 0;
+}
+
+/* One server-name byte per invocation: lowercased into s->tmp. */
+static int sni_name_byte(__u64 idx, void *ctxp)
+{
+	struct sni_parse_ctx *c = ctxp;
+	__u32 i = (__u32)idx;
+	if (i >= c->sni_len || i >= DNS_NAME_MAX)
+		return 1;
+	__u32 p = c->sni_off + i;
+	if (p >= c->n)
+		return 1;
+	asm volatile("" : "+r"(p));
+	__u8 ch = c->s->b[p & (DNS_SCRATCH - 1)];
+	if (ch >= 'A' && ch <= 'Z')
+		ch += 32;
+	__u32 mi = i;
+	asm volatile("" : "+r"(mi));
+	c->s->tmp[mi & 0x7f] = ch;
+	c->m = i + 1;
+	return 0;
+}
+
+/* sni_denied: -EPERM when msg's payload is a TLS ClientHello whose server
+ * name matches the denied set; 0 otherwise. Every bail-out returns 0: this is
+ * a deny-only deepening of the egress layer, so an unparseable send falls
+ * through to the address-level verdicts that already ran. */
+static __always_inline int sni_denied(struct msghdr *msg, int size)
+{
+	/* smallest conceivable ClientHello with an SNI is well past this */
+	if (size < 47 || !msg)
+		return 0;
+	if (!bpf_core_enum_value_exists(enum iter_type, ITER_UBUF))
+		return 0;
+	if (BPF_CORE_READ(msg, msg_iter.iter_type) !=
+	    bpf_core_enum_value(enum iter_type, ITER_UBUF))
+		return 0;
+	void *ubuf = BPF_CORE_READ(msg, msg_iter.ubuf);
+	if (!ubuf)
+		return 0;
+
+	/* cheap magic check before pulling the whole buffer: TLS handshake
+	 * record (0x16), TLS major version 3, handshake type ClientHello. */
+	__u8 h6[6];
+	if (bpf_probe_read_user(h6, sizeof(h6), ubuf))
+		return 0;
+	if (h6[0] != 0x16 || h6[1] != 0x03 || h6[5] != 0x01)
+		return 0;
+
+	__u32 z = 0;
+	struct dns_scratch *s = bpf_map_lookup_elem(&sni_scratch_buf, &z);
+	if (!s)
+		return 0;
+	__u32 n = (__u32)size;
+	if (n > DNS_SCRATCH)
+		n = DNS_SCRATCH;
+	if (bpf_probe_read_user(s->b, n, ubuf))
+		return 0;
+
+	/* 5B record header + 4B handshake header + 2B version + 32B random */
+	__u32 off = 43;
+	if (off + 1 > n)
+		return 0;
+	__u32 so = off;
+	asm volatile("" : "+r"(so));
+	off += 1 + s->b[so & (DNS_SCRATCH - 1)]; /* session id */
+	if (off + 2 > n)
+		return 0;
+	__u32 c0 = off, c1 = off + 1;
+	asm volatile("" : "+r"(c0), "+r"(c1));
+	__u32 cs = ((__u32)s->b[c0 & (DNS_SCRATCH - 1)] << 8) |
+		   s->b[c1 & (DNS_SCRATCH - 1)];
+	off += 2 + cs; /* cipher suites */
+	if (off + 1 > n)
+		return 0;
+	__u32 po = off;
+	asm volatile("" : "+r"(po));
+	off += 1 + s->b[po & (DNS_SCRATCH - 1)]; /* compression methods */
+	if (off + 2 > n)
+		return 0;
+	__u32 e0 = off, e1 = off + 1;
+	asm volatile("" : "+r"(e0), "+r"(e1));
+	__u32 extlen = ((__u32)s->b[e0 & (DNS_SCRATCH - 1)] << 8) |
+		       s->b[e1 & (DNS_SCRATCH - 1)];
+	off += 2;
+
+	struct sni_parse_ctx sc = {};
+	sc.s = s;
+	sc.n = n;
+	sc.off = off;
+	sc.end = off + extlen;
+	if (sc.end > n)
+		sc.end = n;
+	bpf_loop(32, sni_ext_one, &sc, 0);
+	if (sc.sni_len == 0 || sc.sni_len > DNS_NAME_MAX)
+		return 0;
+	bpf_loop(DNS_NAME_MAX, sni_name_byte, &sc, 0);
+	if (sc.m == 0 || sc.m != sc.sni_len)
+		return 0;
+
+	/* Reversed-name lookup, exactly like the DNS observer's. */
+	struct dns_parse_ctx pc = {};
+	pc.s = s;
+	pc.m = sc.m;
+	__builtin_memset(&s->qk, 0, sizeof(s->qk));
+	bpf_loop(128, dns_rev_byte, &pc, 0);
+	s->qk.prefixlen = (sc.m + 1) * 8;
+	__u8 *dv = bpf_map_lookup_elem(&sni_denied_names, &s->qk);
+	if (dv && *dv == 2)
+		return -EPERM;
+	return 0;
+}
+
+/* A second socket_sendmsg program (BPF-LSM programs stack: each may deny).
+ * The address gate above already ran; this deepens it by the intended NAME. */
+SEC("lsm/socket_sendmsg")
+int BPF_PROG(core_sendmsg_sni, struct socket *sock, struct msghdr *msg, int size, int ret)
+{
+	if (ret != 0)
+		return lsm_ret(ret);
+	__u32 tgid = bpf_get_current_pid_tgid() >> 32;
+	if (watched_val(tgid) == 0)
+		return 0;
+	int v = sni_denied(msg, size);
+	if (v != 0) {
+		struct file_id zid = {};
+		emit(tgid, EV_CONNECT, zid, observe_on(), 0, 0);
+		return observe_on() ? 0 : v;
+	}
+	return 0;
 }

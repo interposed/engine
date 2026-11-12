@@ -68,10 +68,14 @@ int BPF_PROG(core_bprm_check, struct linux_binprm *bprm, int ret)
 	if (id_verdict(id) & ID_ALLOW_EXEC)
 		return 0;
 
-	/* Not explicitly allowed. Emit for the userspace policy/approval path.
-	 * Under OBSERVE, record as would-deny and allow; under ENFORCE, deny.
-	 * (The full build consults a per-pid preauth table here; this reference
-	 * keeps the default fail-closed.) */
+	/* Not explicitly allowed. A scoped approval (this tgid, this inode, not
+	 * yet expired) opens it - preauth ranks below the ID_DENIED check above,
+	 * so an approval can never override a written deny. */
+	if (preauth_ok(tgid, EV_EXEC, 0, (const __u8 *)&id))
+		return 0;
+
+	/* Emit for the userspace policy/approval path. Under OBSERVE, record as
+	 * would-deny and allow; under ENFORCE, deny (held, fail-closed). */
 	__u8 obs = observe_on();
 	emit(tgid, EV_EXEC, id, obs, buf, n);
 	return obs ? 0 : -EPERM;

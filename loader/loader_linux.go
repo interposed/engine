@@ -32,6 +32,8 @@ import (
 	"github.com/cilium/ebpf/ringbuf"
 	"github.com/cilium/ebpf/rlimit"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/interposed/core/compile"
 	"github.com/interposed/core/enforcer"
 	"github.com/interposed/core/policy"
@@ -70,6 +72,14 @@ type egressKey struct {
 	Addr   [16]byte
 }
 
+// cidrKey mirrors struct cidr_key {__u32 prefixlen; __u8 addr[16];}, the LPM-trie
+// key for egress_cidr_deny / egress_cidr_allow. Addr is in v6 space (a v4 rule is
+// stored as its ::ffff: and NAT64 forms); prefixlen is bits over Addr.
+type cidrKey struct {
+	PrefixLen uint32
+	Addr      [16]byte
+}
+
 // bpfEvent mirrors struct event in bpf/common.bpf.h (packed, little-endian on
 // the amd64/arm64 targets). binary.Read consumes the fields in order; the C
 // struct has no interior padding (comm follows would_deny directly).
@@ -101,6 +111,7 @@ var sharedMaps = map[string]bool{
 	"watched_pids":     true,
 	"enforcement_mode": true,
 	"events":           true,
+	"preauth":          true,
 }
 
 // Loader is a live, attached BPF-LSM enforcer. It implements enforcer.Enforcer.
@@ -304,6 +315,8 @@ func kindFromWire(k uint32) enforcer.EventKind {
 		return enforcer.KindSocketCreate
 	case 9: // EV_BPF
 		return enforcer.KindBPF
+	case 10: // EV_FDPASS
+		return enforcer.KindFDPass
 	}
 	return enforcer.KindUnknown
 }
@@ -365,10 +378,79 @@ func (l *Loader) SetStopProtect(on bool) error {
 // the full build). Kept to satisfy the interface.
 func (l *Loader) Unlock(time.Duration) error { return nil }
 
-// PreAuthorize is a documented no-op in the open reference: there is no kernel
-// preauth table here (exec.bpf.c keeps the default fail-closed). A platform
-// build adds a per-pid preauth map and consults it at the hook.
-func (l *Loader) PreAuthorize(enforcer.PreAuth) error { return nil }
+// preauthKey mirrors struct preauth_key in common.bpf.h.
+type preauthKey struct {
+	Tgid uint32
+	Kind uint16
+	Port uint16
+	Tgt  [16]byte
+}
+
+// PreAuthorize installs a scoped, expiring approval the kernel hooks consult:
+// this pid (not its descendants), this kind, this target, until ExpiresAt.
+// Exec and file kinds name a path, resolved to its inode NOW (a later swap at
+// the same path is not covered); connect names "ip:port" or a bare ip (any
+// port). In the kernel a preauth ranks as an ALLOW SOURCE - it opens what the
+// default closes and what quarantine holds, but never overrides a written
+// deny or the infra floor. Expiry is exact (the hook compares a monotonic
+// deadline on every lookup); expired entries are swept lazily on the next
+// PreAuthorize call.
+func (l *Loader) PreAuthorize(p enforcer.PreAuth) error {
+	m := l.maps["preauth"]
+	if m == nil {
+		return errors.New("loader: preauth missing")
+	}
+	if p.PID <= 0 {
+		return fmt.Errorf("loader: preauth needs a pid (scope is one process)")
+	}
+	ttl := time.Until(p.ExpiresAt)
+	if ttl <= 0 {
+		return fmt.Errorf("loader: preauth for %q already expired (ExpiresAt is the scope's end)", p.Target)
+	}
+	targets, err := preauthTargets(p, compile.StatResolver)
+	if err != nil {
+		return err
+	}
+	deadline := monotonicNow() + uint64(ttl)
+	for _, t := range targets {
+		k := preauthKey{Tgid: uint32(p.PID), Kind: t.kind, Port: t.port, Tgt: t.tgt}
+		if err := m.Update(k, deadline, ebpf.UpdateAny); err != nil {
+			return err
+		}
+	}
+	l.sweepPreauth(m)
+	return nil
+}
+
+// sweepPreauth removes expired entries. Correctness never depends on it (the
+// hook checks the deadline on every lookup); it only keeps the table small.
+func (l *Loader) sweepPreauth(m *ebpf.Map) {
+	now := monotonicNow()
+	var (
+		k       preauthKey
+		dl      uint64
+		expired []preauthKey
+	)
+	it := m.Iterate()
+	for it.Next(&k, &dl) {
+		if dl <= now {
+			expired = append(expired, k)
+		}
+	}
+	for _, kk := range expired {
+		_ = m.Delete(kk)
+	}
+}
+
+// monotonicNow is CLOCK_MONOTONIC in ns - the same clock bpf_ktime_get_ns
+// reads, so userspace deadlines and the in-kernel comparison agree.
+func monotonicNow() uint64 {
+	var ts unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &ts); err != nil {
+		return 0 // lookup then sees an already-expired entry: fail closed
+	}
+	return uint64(ts.Sec)*1e9 + uint64(ts.Nsec)
+}
 
 // ---- Enforcer: deny ------------------------------------------------
 
@@ -472,6 +554,19 @@ func (l *Loader) DenyEgress(ip net.IP, port uint16) error { return l.egress(ip, 
 // AllowEgress programs an explicit allow (consulted before the default).
 func (l *Loader) AllowEgress(ip net.IP, port uint16) error { return l.egress(ip, port, 1) }
 
+// QuarantineEgress programs a hold (verdict 3) for ip:port: denied like an
+// explicit deny, emitting the same event, but openable by a scoped TTL grant
+// (PreAuthorize) for the granted pid - and by nothing else. It ranks below a
+// written deny and above every allow source. Like DenyEgress/AllowEgress this
+// writes the key unconditionally; rank across rules is the programmer's job
+// (Program and ResolveAndProgram order writes allow < quarantine < deny).
+func (l *Loader) QuarantineEgress(ip net.IP, port uint16) error { return l.egress(ip, port, 3) }
+
+// ForgetEgress removes the exact egress entry for ip:port (and the NAT64 twin
+// a v4 address was programmed with), whatever its verdict. Removing an absent
+// entry is a no-op.
+func (l *Loader) ForgetEgress(ip net.IP, port uint16) error { return l.egressDel(ip, port) }
+
 func (l *Loader) egress(ip net.IP, port uint16, verdict uint8) error {
 	m := l.maps["egress_verdict"]
 	if m == nil {
@@ -504,6 +599,323 @@ func (l *Loader) egress(ip net.IP, port uint16, verdict uint8) error {
 	return m.Update(k, verdict, ebpf.UpdateAny)
 }
 
+// egressDel deletes the exact key(s) egress() writes for ip:port. A missing
+// key is not an error (cleanup paths need not track what was programmed).
+func (l *Loader) egressDel(ip net.IP, port uint16) error {
+	m := l.maps["egress_verdict"]
+	if m == nil {
+		return errors.New("loader: egress_verdict missing")
+	}
+	del := func(k egressKey) error {
+		if err := m.Delete(k); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			return err
+		}
+		return nil
+	}
+	if v4 := ip.To4(); v4 != nil {
+		var k egressKey
+		k.Family = afINET
+		k.Port = port
+		copy(k.Addr[:4], v4)
+		if err := del(k); err != nil {
+			return err
+		}
+		var k6 egressKey
+		k6.Family = afINET6
+		k6.Port = port
+		copy(k6.Addr[:12], nat64Prefix[:])
+		copy(k6.Addr[12:16], v4)
+		return del(k6)
+	}
+	v6 := ip.To16()
+	if v6 == nil {
+		return fmt.Errorf("loader: bad ip %v", ip)
+	}
+	var k egressKey
+	k.Family = afINET6
+	k.Port = port
+	copy(k.Addr[:], v6)
+	return del(k)
+}
+
+// LearnIP adds ip to the containment allow set (egress_learned): a watched
+// process may reach it because an allowed DNS name resolved to it. Port-
+// agnostic (DNS answers an address, not a port). A v4 address is also written
+// in its NAT64 form, mirroring egress(). Checked in-kernel after every static
+// deny, so learning an address can never undo a deny. The learned set's
+// lifecycle is the caller's: ForgetIP on TTL expiry, FlushLearned on reload.
+func (l *Loader) LearnIP(ip net.IP) error { return l.learned(ip, false) }
+
+// ForgetIP removes ip (and its NAT64 form) from the learned allow set.
+func (l *Loader) ForgetIP(ip net.IP) error { return l.learned(ip, true) }
+
+func (l *Loader) learned(ip net.IP, del bool) error {
+	m := l.maps["egress_learned"]
+	if m == nil {
+		return errors.New("loader: egress_learned missing")
+	}
+	write := func(k egressKey) error {
+		if del {
+			if err := m.Delete(k); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+				return err
+			}
+			return nil
+		}
+		return m.Update(k, uint8(1), ebpf.UpdateAny)
+	}
+	if v4 := ip.To4(); v4 != nil {
+		var k egressKey
+		k.Family = afINET
+		copy(k.Addr[:4], v4)
+		if err := write(k); err != nil {
+			return err
+		}
+		var k6 egressKey
+		k6.Family = afINET6
+		copy(k6.Addr[:12], nat64Prefix[:])
+		copy(k6.Addr[12:16], v4)
+		return write(k6)
+	}
+	v6 := ip.To16()
+	if v6 == nil {
+		return fmt.Errorf("loader: bad ip %v", ip)
+	}
+	var k egressKey
+	k.Family = afINET6
+	copy(k.Addr[:], v6)
+	return write(k)
+}
+
+// dnsNameKey mirrors struct dns_name_key in net.bpf.c (LPM trie key: prefix
+// length in bits + the reversed, lowercased name bytes).
+type dnsNameKey struct {
+	PrefixLen uint32
+	Name      [dnsNameMax + 8]byte
+}
+
+// AllowName adds a DNS name pattern to the in-kernel observer's allow set
+// (dns_allowed_names): when a watched process receives a DNS response whose
+// QUESTION matches the pattern, the answer addresses are written into
+// egress_learned by the kernel itself. An exact name ("api.example.com")
+// matches only itself; a wildcard ("*.example.com") matches one-or-more
+// leading labels and never the apex, mirroring policy hostMatch. This is the
+// path that makes a wildcard host rule enforceable and keeps a containment
+// run (DefaultEgress(false)) following TTL churn without userspace in the
+// loop. Learned addresses are still consulted AFTER every static deny.
+func (l *Loader) AllowName(host string) error { return l.allowedName(host, false) }
+
+// DisallowName removes a DNS name pattern from the observer's allow set.
+// Addresses already learned from it stay in egress_learned until ForgetIP or
+// FlushLearned; a policy reload should flush.
+func (l *Loader) DisallowName(host string) error { return l.allowedName(host, true) }
+
+func (l *Loader) allowedName(host string, del bool) error {
+	return l.nameEntry("dns_allowed_names", host, 1, del)
+}
+
+// DenySNI adds a TLS server-name pattern to the in-kernel SNI deny set: a
+// watched process sending a ClientHello whose server_name matches (exact, or
+// "*.suffix" wildcard) is denied at sendmsg. Deny-only by design - SNI is
+// client-asserted, sound to deny by, unsound to allow by. ECH and QUIC are
+// documented bypasses; the address-level deny floor remains the backstop.
+func (l *Loader) DenySNI(host string) error { return l.nameEntry("sni_denied_names", host, 2, false) }
+
+// UndenySNI removes a server-name pattern from the SNI deny set.
+func (l *Loader) UndenySNI(host string) error { return l.nameEntry("sni_denied_names", host, 2, true) }
+
+func (l *Loader) nameEntry(mapName, host string, val uint8, del bool) error {
+	m := l.maps[mapName]
+	if m == nil {
+		return fmt.Errorf("loader: %s missing", mapName)
+	}
+	bits, data, err := dnsNameKeyBytes(host)
+	if err != nil {
+		return err
+	}
+	k := dnsNameKey{PrefixLen: bits, Name: data}
+	if del {
+		if err := m.Delete(k); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			return err
+		}
+		return nil
+	}
+	return m.Update(k, val, ebpf.UpdateAny)
+}
+
+// filePathKey mirrors struct file_path_key in file.bpf.c.
+type filePathKey struct {
+	PrefixLen uint32
+	Path      [256]byte
+}
+
+// AllowPathWrites / DenyPathWrites program a file-rule subtree (both its
+// exact and its subtree LPM entries): writes and mutations by a watched
+// process inside it are allowed (1) or denied (2). Longest prefix wins in
+// kernel, so a deny nested inside an allow protects its corner. A policy
+// quarantine compiles as a deny - held fail-closed, the emitted event is the
+// approval plane's signal.
+func (l *Loader) AllowPathWrites(path string) error { return l.pathEntry(path, 1, false) }
+func (l *Loader) DenyPathWrites(path string) error  { return l.pathEntry(path, 2, false) }
+
+// ForgetPath removes a path rule's entries (absent entries are a no-op).
+func (l *Loader) ForgetPath(path string) error { return l.pathEntry(path, 0, true) }
+
+func (l *Loader) pathEntry(path string, val uint8, del bool) error {
+	m := l.maps["file_paths"]
+	if m == nil {
+		return errors.New("loader: file_paths missing")
+	}
+	entries, err := filePathKeys(path)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		k := filePathKey{PrefixLen: e.bits, Path: e.data}
+		if del {
+			if err := m.Delete(k); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+				return err
+			}
+			continue
+		}
+		if err := m.Update(k, val, ebpf.UpdateAny); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// DefaultFileWrite sets the fall-through verdict for watched writes on paths
+// no rule covers: allow(true) or deny(false). The map's unprogrammed state
+// (0) is also a deny, so a loader with no policy keeps the blanket-deny
+// posture rather than falling open.
+func (l *Loader) DefaultFileWrite(allow bool) error {
+	m := l.maps["file_write_default"]
+	if m == nil {
+		return errors.New("loader: file_write_default missing")
+	}
+	v := uint8(2)
+	if allow {
+		v = 1
+	}
+	return m.Update(uint32(0), v, ebpf.UpdateAny)
+}
+
+// FlushLearned clears the whole learned allow set (policy reload: nothing an
+// old policy's names resolved to survives into the new one).
+func (l *Loader) FlushLearned() error {
+	m := l.maps["egress_learned"]
+	if m == nil {
+		return errors.New("loader: egress_learned missing")
+	}
+	var (
+		k    egressKey
+		v    uint8
+		keys []egressKey
+	)
+	it := m.Iterate()
+	for it.Next(&k, &v) {
+		keys = append(keys, k)
+	}
+	if err := it.Err(); err != nil {
+		return err
+	}
+	for _, kk := range keys {
+		if err := m.Delete(kk); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+// DenyCIDR programs an address-range deny; AllowCIDR an address-range allow. The
+// deny trie is consulted before the allow trie in-kernel, so a deny cannot be
+// shadowed by a more specific allow (deny-first, matching policy DecideEgress).
+func (l *Loader) DenyCIDR(n *net.IPNet) error  { return l.cidr(n, 2) }
+func (l *Loader) AllowCIDR(n *net.IPNet) error { return l.cidr(n, 1) }
+
+// QuarantineCIDR programs a held range (verdict 3, in the deny trie): denied
+// unless a scoped preauth grant opens the address for the granted pid. Within
+// the deny trie, longest prefix decides between a deny and a quarantine.
+// UndenyCIDR removes it (same trie).
+func (l *Loader) QuarantineCIDR(n *net.IPNet) error { return l.cidr(n, 3) }
+
+// UndenyCIDR / UnallowCIDR remove a previously programmed CIDR rule from its
+// trie (both the ::ffff: and NAT64 forms for a v4 prefix). Removing an absent
+// rule is a no-op, so cleanup paths need not track what was programmed.
+func (l *Loader) UndenyCIDR(n *net.IPNet) error  { return l.cidrDel(n, "egress_cidr_deny") }
+func (l *Loader) UnallowCIDR(n *net.IPNet) error { return l.cidrDel(n, "egress_cidr_allow") }
+
+// cidr programs one CIDR rule into the allow (1) LPM trie, or the deny trie
+// for a deny (2) or quarantine (3). A v4 prefix a.b.c.d/n is stored in v6
+// space as ::ffff:a.b.c.d/(96+n) AND as its 64:ff9b:: NAT64 form, so an
+// inbound v4, v4-mapped, or NAT64-translated destination all match the one
+// rule (mirrors egress() for exact IPs).
+func (l *Loader) cidr(n *net.IPNet, verdict uint8) error {
+	mapName := "egress_cidr_allow"
+	if verdict == 2 || verdict == 3 {
+		mapName = "egress_cidr_deny"
+	}
+	m := l.maps[mapName]
+	if m == nil {
+		return fmt.Errorf("loader: %s missing", mapName)
+	}
+	keys, err := cidrTrieKeys(n)
+	if err != nil {
+		return err
+	}
+	for _, k := range keys {
+		if err := m.Update(k, verdict, ebpf.UpdateAny); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (l *Loader) cidrDel(n *net.IPNet, mapName string) error {
+	m := l.maps[mapName]
+	if m == nil {
+		return fmt.Errorf("loader: %s missing", mapName)
+	}
+	keys, err := cidrTrieKeys(n)
+	if err != nil {
+		return err
+	}
+	for _, k := range keys {
+		if err := m.Delete(k); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+// cidrTrieKeys expands a prefix into its v6-space trie keys: one for a v6
+// prefix, two for a v4 prefix (the ::ffff: form and the 64:ff9b:: NAT64 form).
+func cidrTrieKeys(n *net.IPNet) ([]cidrKey, error) {
+	ones, bits := n.Mask.Size()
+	if bits == 0 {
+		return nil, fmt.Errorf("loader: non-contiguous cidr mask %v", n)
+	}
+	if v4 := n.IP.To4(); v4 != nil && bits == 32 {
+		var k cidrKey
+		k.PrefixLen = uint32(96 + ones)
+		k.Addr[10], k.Addr[11] = 0xff, 0xff
+		copy(k.Addr[12:16], v4)
+		var k64 cidrKey
+		k64.PrefixLen = uint32(96 + ones)
+		copy(k64.Addr[:12], nat64Prefix[:])
+		copy(k64.Addr[12:16], v4)
+		return []cidrKey{k, k64}, nil
+	}
+	v6 := n.IP.To16()
+	if v6 == nil {
+		return nil, fmt.Errorf("loader: bad cidr ip %v", n.IP)
+	}
+	var k cidrKey
+	k.PrefixLen = uint32(ones)
+	copy(k.Addr[:], v6)
+	return []cidrKey{k}, nil
+}
+
 // ---- protect -------------------------------------------------------------
 
 // Protect adds pid to protected_pids (a watched agent may not signal/ptrace/bpf
@@ -518,10 +930,10 @@ func (l *Loader) Protect(pid uint32) error {
 
 // ---- policy programming --------------------------------------------------
 
-// Program writes a compiled policy into the maps: inode allow/deny, the
-// egress default, and any egress rules that carry a literal IP. Host and CIDR
-// rules (which need DNS resolution and an LPM trie) are returned as deferred so
-// the caller can resolve them; the open reference programs literal IPs only.
+// Program writes a compiled policy into the maps: inode allow/deny, the egress
+// default, egress rules that carry a literal IP, and CIDR rules (into the LPM
+// tries). Only host rules naming a DNS name (which need resolution) are returned
+// as deferred so the caller can resolve them.
 func (l *Loader) Program(me *compile.MapEntries) (deferred []policy.EgressRule, err error) {
 	if me == nil {
 		return nil, errors.New("loader: nil map entries")
@@ -532,25 +944,146 @@ func (l *Loader) Program(me *compile.MapEntries) (deferred []policy.EgressRule, 
 	if err := l.DefaultEgress(me.DefaultEgress == 1); err != nil {
 		return nil, err
 	}
+	if err := l.DefaultFileWrite(me.DefaultFileWrite == 1); err != nil {
+		return nil, err
+	}
+	for _, r := range me.FileRules {
+		if r.Action == policy.Allow {
+			if err := l.AllowPathWrites(r.Path); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if err := l.DenyPathWrites(r.Path); err != nil {
+			return nil, err
+		}
+	}
 	for id, bits := range me.Verdicts {
 		if err := l.setVerdict(id, bits); err != nil {
 			return nil, err
 		}
 	}
+	// Exact entries share one map slot per key and deny-trie prefixes one per
+	// prefix, so rules are programmed in rank order - allow, then quarantine,
+	// then deny - and on a collision the strongest verdict is the one that
+	// lands. (Host rules naming a DNS name get the same ordering when they are
+	// resolved, in ResolveAndProgram.)
+	var byRank [3][]policy.EgressRule // 0 allow, 1 quarantine, 2 deny
 	for _, r := range me.EgressRules {
-		if ip := net.ParseIP(r.Host); ip != nil {
-			verdict := uint8(1)
-			if r.Action == policy.Deny {
-				verdict = 2
-			}
-			if err := l.egress(ip, uint16(r.Port), verdict); err != nil {
-				return nil, err
-			}
+		if r.CIDR == "" && net.ParseIP(r.Host) == nil {
+			deferred = append(deferred, r) // host naming a DNS name: needs resolution
 			continue
 		}
-		deferred = append(deferred, r) // host/CIDR: needs runtime resolution
+		switch r.Action {
+		case policy.Deny:
+			byRank[2] = append(byRank[2], r)
+		case policy.Quarantine:
+			byRank[1] = append(byRank[1], r)
+		default:
+			byRank[0] = append(byRank[0], r)
+		}
+	}
+	verdicts := [3]uint8{1, 3, 2}
+	for rank, rules := range byRank {
+		for _, r := range rules {
+			if r.CIDR != "" {
+				_, n, err := net.ParseCIDR(r.CIDR)
+				if err != nil {
+					return nil, fmt.Errorf("loader: bad cidr %q: %w", r.CIDR, err)
+				}
+				if err := l.cidr(n, verdicts[rank]); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			if err := l.egress(net.ParseIP(r.Host), uint16(r.Port), verdicts[rank]); err != nil {
+				return nil, err
+			}
+		}
 	}
 	return deferred, nil
+}
+
+// ResolveAndProgram resolves the host rules Program deferred (DNS names) and
+// programs their current addresses into the egress maps. It is the userspace
+// resolve-at-load path: a host naming a port becomes an exact egress_verdict
+// entry; a host naming any port becomes a host-route in the CIDR trie (that map
+// is port-agnostic). Deny rules are applied so they cannot be shadowed by an
+// allow - including an allow that resolves onto an address an earlier deny (a
+// literal rule, or a denied host sharing a CDN address) already covers.
+//
+// It returns the rules it could not enforce: unresolvable wildcards, which need
+// the in-kernel DNS-observation path, and hosts that failed to resolve. The
+// caller decides whether an unenforceable host rule is fatal (fail-closed) for
+// its posture; this method does not guess. A nil resolve uses DefaultHostResolver.
+func (l *Loader) ResolveAndProgram(deferred []policy.EgressRule, resolve HostResolver) (unresolvable, failed []policy.EgressRule, err error) {
+	if resolve == nil {
+		resolve = DefaultHostResolver
+	}
+	actions, unresolvable, failed := planHostEgress(deferred, resolve)
+	for _, a := range actions {
+		switch {
+		case a.route:
+			n := hostRoute(a.ip)
+			if n == nil {
+				return unresolvable, failed, fmt.Errorf("loader: bad resolved ip %v", a.ip)
+			}
+			if err := l.cidr(n, a.verdict); err != nil {
+				return unresolvable, failed, err
+			}
+		case a.verdict == 1:
+			// An allow must never clobber a deny or quarantine already
+			// programmed for this exact key (rank across call order, not just
+			// within this batch).
+			if v := l.exactVerdict(a.ip, a.port); v == 2 || v == 3 {
+				continue
+			}
+			if err := l.egress(a.ip, a.port, 1); err != nil {
+				return unresolvable, failed, err
+			}
+		case a.verdict == 3:
+			// A quarantine holds what was undecided; it never weakens a deny.
+			if l.exactVerdict(a.ip, a.port) == 2 {
+				continue
+			}
+			if err := l.egress(a.ip, a.port, 3); err != nil {
+				return unresolvable, failed, err
+			}
+		default: // exact deny
+			if err := l.egress(a.ip, a.port, 2); err != nil {
+				return unresolvable, failed, err
+			}
+		}
+	}
+	return unresolvable, failed, nil
+}
+
+// exactVerdict returns the verdict egress_verdict currently holds for this
+// exact ip:port (0 if absent), checked on the canonical key (v4 address or raw
+// v6) that egress() writes first. Used to keep rank across call order: an
+// allow never clobbers a deny (2) or quarantine (3), a quarantine never
+// weakens a deny.
+func (l *Loader) exactVerdict(ip net.IP, port uint16) uint8 {
+	m := l.maps["egress_verdict"]
+	if m == nil {
+		return 0
+	}
+	var k egressKey
+	k.Port = port
+	if v4 := ip.To4(); v4 != nil {
+		k.Family = afINET
+		copy(k.Addr[:4], v4)
+	} else if v6 := ip.To16(); v6 != nil {
+		k.Family = afINET6
+		copy(k.Addr[:], v6)
+	} else {
+		return 0
+	}
+	var v uint8
+	if err := m.Lookup(k, &v); err != nil {
+		return 0
+	}
+	return v
 }
 
 // ---- teardown ------------------------------------------------------------

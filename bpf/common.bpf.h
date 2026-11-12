@@ -64,6 +64,46 @@ struct {
 	__type(value, __u8);  /* 1 watched, 2 egress-only, 3 lite */
 } watched_pids SEC(".maps");
 
+/* preauth: the scoped, expiring approval table - how a consent decision made
+ * in userspace (a human gate, an identity plane) reaches the kernel hooks
+ * without the kernel knowing anything about humans (enforcer.PreAuth).
+ *
+ * Scope is deliberate and narrow: one tgid (not its descendants), one kind,
+ * one target. The target field is kind-specific: exec and file kinds carry
+ * the inode identity (dev u64 + ino u64, the same bytes as struct file_id);
+ * EV_CONNECT carries the v6-space address with the port in the key (port 0 =
+ * any port, checked as a second lookup). The value is a CLOCK_MONOTONIC
+ * deadline in ns (bpf_ktime_get_ns clock): entries expire exactly at lookup
+ * time, with no sweeper on the enforcement path - userspace sweeps lazily.
+ *
+ * RANK: preauth is an ALLOW SOURCE, consulted after every explicit deny
+ * (denied inode, exact/CIDR egress deny, the infra floor), so an approval can
+ * open what the DEFAULT closes but can never override a written deny. */
+struct preauth_key {
+	__u32 tgid;
+	__u16 kind; /* enum event_kind */
+	__u16 port; /* EV_CONNECT only; 0 otherwise / any-port */
+	__u8  tgt[16];
+};
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 4096);
+	__type(key, struct preauth_key);
+	__type(value, __u64); /* monotonic deadline ns */
+} preauth SEC(".maps");
+
+static __always_inline int preauth_ok(__u32 tgid, __u16 kind, __u16 port,
+				      const __u8 *tgt16)
+{
+	struct preauth_key k = {};
+	k.tgid = tgid;
+	k.kind = kind;
+	k.port = port;
+	__builtin_memcpy(k.tgt, tgt16, 16);
+	__u64 *dl = bpf_map_lookup_elem(&preauth, &k);
+	return dl && *dl > bpf_ktime_get_ns();
+}
+
 /* enforcement_mode[0]: 1 = OBSERVE (policy denies recorded + allowed), else
  * ENFORCE. Integrity denials ignore this. */
 struct {
@@ -89,6 +129,7 @@ enum event_kind {
 	EV_PTRACE,
 	EV_SOCKET_CREATE,
 	EV_BPF,
+	EV_FDPASS, /* SCM_RIGHTS fd received (file_receive) */
 };
 
 struct event {
