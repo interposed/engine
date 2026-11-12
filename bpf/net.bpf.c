@@ -697,18 +697,29 @@ static __always_inline int dns_observe(struct sock *sk, struct msghdr *msg,
 	return 0;
 }
 
+/* The return value is read with bpf_get_func_ret(), never as a positional
+ * ctx slot: udp_recvmsg's arity differs across kernels (6.x takes an
+ * addr_len parameter that 7.x dropped), so a hardcoded "arg after the last"
+ * slot is rejected by the verifier on one side or the other. The arguments
+ * we do read (sk, msg, flags) keep their low slots on both. */
 SEC("fexit/udp_recvmsg")
 int BPF_PROG(core_dns_udp4, struct sock *sk, struct msghdr *msg, size_t len,
-	     int flags, int *addr_len, int ret)
+	     int flags)
 {
-	return dns_observe(sk, msg, flags, ret);
+	__u64 r = 0;
+	if (bpf_get_func_ret(ctx, &r))
+		return 0; /* no return slot: nothing to observe, fail closed */
+	return dns_observe(sk, msg, flags, (int)r);
 }
 
 SEC("fexit/udpv6_recvmsg")
 int BPF_PROG(core_dns_udp6, struct sock *sk, struct msghdr *msg, size_t len,
-	     int flags, int *addr_len, int ret)
+	     int flags)
 {
-	return dns_observe(sk, msg, flags, ret);
+	__u64 r = 0;
+	if (bpf_get_func_ret(ctx, &r))
+		return 0;
+	return dns_observe(sk, msg, flags, (int)r);
 }
 
 /* ---- TLS SNI deny (design comment above sni_denied_names) ---------------- */
