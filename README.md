@@ -59,7 +59,9 @@ why `duo` is enforcer + identity and the gate first appears at `trio`.
   its own root. See [`docs/SECURITY.md`](docs/SECURITY.md).
 - **Default is fail-closed.** An unreadable policy or an unresolvable path: deny.
   Anything not in the allow or deny list: quarantine — blocked and held, never
-  allowed through by default.
+  allowed through by default. With `--approve` on a terminal, an unknown binary
+  is resolved by a basic allow/deny prompt (below); with no terminal, it stays
+  held.
 
 ## Run a policy
 
@@ -68,6 +70,7 @@ The core is runnable standalone — put a policy on a machine and enforce it:
 ```
 interposed run <policy.yaml> -- <command> [args...]   # enforce on a command + its descendants
 interposed run --pid <pid> <policy.yaml>              # enforce on an existing process tree
+interposed run --approve <policy.yaml> -- <command>   # prompt allow/deny on an unknown binary (default on)
 ```
 
 It loads the policy, attaches the BPF-LSM floor, watches the process tree, and
@@ -80,14 +83,21 @@ BPF-LSM kernel; machine-level (no per-agent identity — that arrives with the
 - **allow** — the binary runs. No prompt.
 - **deny** — the binary is blocked. No prompt.
 - **quarantine** — anything *not* in the allow or deny list: blocked fail-closed
-  and recorded, **held pending resolution**. Only the unknown is held.
+  and recorded. With `--approve` on a terminal it is resolved by a **basic
+  allow/deny prompt** (the open-core moat); otherwise it is **held**.
 
-Resolving a quarantined item is a **separate layer, not in the open core**: an
-actor resolves it with allow / deny / escalate. Allow and deny mutate the policy
-when the actor is authorized to write it (one-time otherwise); escalate delegates
-to *another* decision-maker and never mutates policy. That layer rides the
-identity plane (aauth delegation); the core carries the enforcement floor, the
-quarantine state, and the audit records that layer consumes.
+**Basic approval (the moat).** The one in-core way to resolve a quarantine is a
+plain yes/no on the unknown binary — a `y/n` in the CLI, a button in a UI, via
+the `ApprovalGate` seam. Allow lets the binary run (it is allowed for the rest of
+the run, so the agent's retry proceeds — the kernel already blocked the first
+attempt fail-closed, and a decision on a human cannot un-block a returned
+syscall); deny, a refusal, or no terminal keeps it blocked. It is deliberately
+basic: **no PIN, no hardware ceremony, no identity, no escalation.** Those — a
+hardware consent ceremony, an authority check that makes a decision permanent by
+writing policy, and *escalate* (delegating to another enrolled decision-maker) —
+ride the identity plane and live in the composed stack, not here. The core
+carries the enforcement floor, the quarantine state, the basic approval, and the
+audit records the richer layer consumes.
 
 Inspect a policy without privilege (any OS):
 

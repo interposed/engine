@@ -39,13 +39,19 @@ The policy has three actions: **allow**, **deny**, **quarantine**.
 4. Every step emits to the `AuditSink` with its disposition
    (allow / deny / quarantine / observe).
 
-Resolving a quarantined item is a **separate layer, not in the open core**. An
-actor (a human or, later, an agent) resolves it with allow / deny / escalate:
-allow and deny mutate the policy when the actor is authorized to write it (a
+A quarantined item has one in-core resolution: a **basic allow/deny approval**
+(the open-core moat), offered through the `ApprovalGate` seam — a `y/n` in the
+CLI, a button in a UI. Allow promotes the inode (the agent's retry runs); deny or
+no answer keeps it blocked. It is deliberately basic: no PIN, no hardware
+ceremony, no identity, no escalation.
+
+The **richer** resolution is a **separate layer, not in the open core**. There an
+actor (a human or, later, an agent) resolves with allow / deny / **escalate**:
+allow and deny mutate the policy when the actor is *authorized* to write it (a
 one-time decision otherwise); escalate delegates it to **another** decision-maker
 and never mutates policy. That layer resolves the actor via `IdentityResolver`
-and routes through `ApprovalGate`; it rides the identity plane (aauth delegation)
-and consumes the quarantine records the core emits.
+and routes through a hardware-backed `ApprovalGate`; it rides the identity plane
+(aauth delegation) and consumes the quarantine records the core emits.
 
 The split matters: the kernel never knows about humans or orgs; it knows pids,
 inodes, addresses, and a `PreAuth` table. A resolution reaches it only as data.

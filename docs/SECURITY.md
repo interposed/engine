@@ -49,8 +49,9 @@ rather than a given.
 ## Posture
 
 - **Fail-closed by default.** Unreadable policy → refuse to run. Unresolvable
-  path → deny. An action not in allow or deny → quarantine (blocked, held).
-  Unconfigured map → deny.
+  path → deny. An action not in allow or deny → quarantine (blocked, held), or,
+  with `--approve` on a terminal, resolved by a basic allow/deny prompt where a
+  refusal or no answer still denies. Unconfigured map → deny.
 - **OBSERVE** records a policy deny as a would-deny and allows it through, for
   rollout. Integrity denials (self-protection, deny, path-unresolvable)
   stay hard in either posture.
