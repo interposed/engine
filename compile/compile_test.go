@@ -105,3 +105,102 @@ func statFileID(t *testing.T, path string) enforcer.FileID {
 	}
 	return id
 }
+
+// TestCompilePathScopedDenyStaysOutOfKernelMaps pins the layering: a deny
+// scoped to a URL path must not be compiled into the kernel's egress rules
+// (it would close the whole host and the allowed sibling paths with it); a
+// path-scoped allow IS compiled, as the host allow it implies.
+func TestCompilePathScopedDenyStaysOutOfKernelMaps(t *testing.T) {
+	p := &policy.Policy{Egress: []policy.EgressRule{
+		{Action: policy.Deny, Host: "api.example.com", Path: "/admin/*"},
+		{Action: policy.Allow, Host: "api.example.com", Path: "/v0/*"},
+		{Action: policy.Deny, Host: "evil.example.com"},
+	}}
+	p.Normalize()
+	me, err := Compile(p, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(me.EgressRules) != 2 {
+		t.Fatalf("got %d kernel egress rules, want 2 (path-scoped deny excluded): %+v", len(me.EgressRules), me.EgressRules)
+	}
+	if me.EgressRules[0].Host != "evil.example.com" || me.EgressRules[0].Action != policy.Deny {
+		t.Errorf("rule 0 = %+v, want the whole-host deny first", me.EgressRules[0])
+	}
+	if me.EgressRules[1].Host != "api.example.com" || me.EgressRules[1].Action != policy.Allow {
+		t.Errorf("rule 1 = %+v, want the path-scoped allow (as a host allow)", me.EgressRules[1])
+	}
+}
+
+// TestCompileFileRulesAndDefault pins that file rules and the file-write
+// default reach MapEntries (the loader's path LPM input), with quarantine
+// passing through as a rule (the loader programs it as protected).
+func TestCompileFileRulesAndDefault(t *testing.T) {
+	p := &policy.Policy{
+		Defaults: policy.Defaults{FileWrite: policy.Deny},
+		File: []policy.FileRule{
+			{Action: policy.Allow, Path: "/work"},
+			{Action: policy.Quarantine, Path: "/work/.git"},
+		},
+	}
+	p.Normalize()
+	me, err := Compile(p, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if me.DefaultFileWrite != 2 {
+		t.Errorf("DefaultFileWrite = %d, want 2 (deny)", me.DefaultFileWrite)
+	}
+	if len(me.FileRules) != 2 {
+		t.Fatalf("got %d file rules, want 2", len(me.FileRules))
+	}
+	allowP := &policy.Policy{Defaults: policy.Defaults{FileWrite: policy.Allow}}
+	allowP.Normalize()
+	me2, err := Compile(allowP, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if me2.DefaultFileWrite != 1 {
+		t.Errorf("DefaultFileWrite = %d, want 1 (allow)", me2.DefaultFileWrite)
+	}
+}
+
+// TestCompileQuarantineEgress pins the kernel side of quarantine: a host-,
+// IP-, or CIDR-level quarantine rule passes into EgressRules (the loader
+// programs it as verdict 3: held, openable only by a scoped preauth grant),
+// while a path-scoped quarantine stays out of the kernel maps like a
+// path-scoped deny - the kernel cannot see paths, so holding the whole host
+// would hold allowed siblings too; DecideURL enforces it instead.
+func TestCompileQuarantineEgress(t *testing.T) {
+	p := &policy.Policy{
+		Egress: []policy.EgressRule{
+			{Action: policy.Quarantine, Host: "held.example.com"},
+			{Action: policy.Quarantine, CIDR: "10.7.0.0/16"},
+			{Action: policy.Quarantine, Host: "api.example.com", Path: "/admin/*"},
+			{Action: policy.Allow, Host: "api.example.com"},
+		},
+	}
+	p.Normalize()
+	if err := p.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	me, err := Compile(p, func(string) (enforcer.FileID, error) { return enforcer.FileID{}, nil })
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	var quar, pathQuar int
+	for _, r := range me.EgressRules {
+		if r.Action == policy.Quarantine {
+			quar++
+			if r.Path != "" {
+				pathQuar++
+			}
+		}
+	}
+	if quar != 2 {
+		t.Errorf("got %d quarantine kernel rules, want 2 (host + CIDR): %+v", quar, me.EgressRules)
+	}
+	if pathQuar != 0 {
+		t.Errorf("a path-scoped quarantine must stay out of the kernel maps: %+v", me.EgressRules)
+	}
+}

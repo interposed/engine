@@ -38,6 +38,13 @@ type MapEntries struct {
 	EgressRules []policy.EgressRule
 	// DefaultEgress is 1 (allow) or 2 (deny), matching default_egress[0].
 	DefaultEgress uint8
+	// FileRules are the path subtree rules for the loader's file_paths LPM
+	// (allow = writable subtree, deny/quarantine = protected; longest prefix
+	// wins in kernel).
+	FileRules []policy.FileRule
+	// DefaultFileWrite is 1 (allow) or 2 (deny) for watched writes on paths
+	// no rule covers, matching file_write_default[0].
+	DefaultFileWrite uint8
 	// Observe is true when posture is OBSERVE.
 	Observe bool
 	// Unresolved lists exec rule paths that could not be stat'd (missing file).
@@ -88,6 +95,15 @@ func Compile(p *policy.Policy, resolve Resolver) (*MapEntries, error) {
 	} else {
 		me.DefaultEgress = 2
 	}
+	if p.Defaults.FileWrite == policy.Allow {
+		me.DefaultFileWrite = 1
+	} else {
+		me.DefaultFileWrite = 2
+	}
+	// File rules pass through for the loader's path LPM; a quarantine subtree
+	// compiles as protected (deny in kernel, held fail-closed - the emitted
+	// event is what an approval plane acts on).
+	me.FileRules = append(me.FileRules, p.File...)
 
 	for _, r := range p.Exec {
 		var id enforcer.FileID
@@ -115,16 +131,29 @@ func Compile(p *policy.Policy, resolve Resolver) (*MapEntries, error) {
 		}
 	}
 
-	// Egress: denies first, then the rest, so the loader programs a floor.
+	// Egress: denies first, then the rest (the loader re-orders writes by rank
+	// anyway: allow < quarantine < deny, so a key collision lands the
+	// strongest verdict). A quarantine rule compiles to kernel verdict 3:
+	// held - denied, event emitted, openable only by a scoped preauth grant.
+	// A path-scoped deny or quarantine stays out of the kernel maps: the
+	// kernel sees only the connection, so programming it would close (or
+	// hold) the whole host and with it the sibling paths an allow may cover.
+	// Both are enforced where paths are visible (policy.DecideURL). A
+	// path-scoped allow IS programmed - as the host allow it implies, since
+	// its paths are unreachable otherwise.
 	for _, r := range p.Egress {
-		if r.Action == policy.Deny {
+		if r.Action == policy.Deny && r.Path == "" {
 			me.EgressRules = append(me.EgressRules, r)
 		}
 	}
 	for _, r := range p.Egress {
-		if r.Action != policy.Deny {
-			me.EgressRules = append(me.EgressRules, r)
+		if r.Action == policy.Deny {
+			continue
 		}
+		if r.Action == policy.Quarantine && r.Path != "" {
+			continue // DecideURL-only, like a path-scoped deny
+		}
+		me.EgressRules = append(me.EgressRules, r)
 	}
 	return me, nil
 }

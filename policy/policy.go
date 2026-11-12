@@ -11,6 +11,9 @@ package policy
 import (
 	"fmt"
 	"net"
+	"net/url"
+	gopath "path"
+	"strconv"
 	"strings"
 
 	"github.com/interposed/core/enforcer"
@@ -63,11 +66,22 @@ type Defaults struct {
 // sets matches: Host is a DNS name (exact, or a leading "*." wildcard), CIDR is
 // an IP range, Port is a destination port (0 = any). Host and CIDR are mutually
 // exclusive within one rule.
+//
+// Path optionally scopes a host rule to a URL path: an exact path, or a
+// trailing "/*" that matches the prefix and everything under it
+// ("/v0/*" matches /v0 and /v0/item/1.json). "example.com/v0/*" in the host
+// field is accepted spelling; Normalize splits it. A path is only visible at
+// the URL-decision layer (DecideURL, consulted by a broker or approval gate
+// that sees the request before it is made); the kernel sees only the
+// connection, so at connection level an allow with a path opens the host and a
+// deny with a path does not close it (DecideEgress ignores partial-path
+// denies; the sibling paths may be allowed).
 type EgressRule struct {
 	Action Action `yaml:"action" json:"action"`
 	Host   string `yaml:"host,omitempty" json:"host,omitempty"`
 	CIDR   string `yaml:"cidr,omitempty" json:"cidr,omitempty"`
 	Port   int    `yaml:"port,omitempty" json:"port,omitempty"`
+	Path   string `yaml:"path,omitempty" json:"path,omitempty"`
 }
 
 // ExecRule matches a binary. Path is the absolute path; when Dev and Ino are
@@ -105,7 +119,17 @@ func (p *Policy) Normalize() {
 	if p.Defaults.Egress == "" {
 		p.Defaults.Egress = Deny
 	}
+	for i := range p.Egress {
+		normalizeEgressPath(&p.Egress[i])
+	}
 	for _, sub := range p.Profiles {
+		if sub == nil {
+			// A profile key with no body (`profiles:\n foo:`) yields a nil
+			// sub-policy. Don't dereference it here; Validate rejects it with a
+			// clear error. Guarding this keeps a malformed file from crashing
+			// the loader (Parse normalizes before it validates).
+			continue
+		}
 		if sub.Posture == "" {
 			sub.Posture = p.Posture
 		}
@@ -113,6 +137,28 @@ func (p *Policy) Normalize() {
 			sub.Defaults = p.Defaults
 		}
 		sub.Normalize()
+	}
+}
+
+// normalizeEgressPath canonicalizes a rule's URL-path scope. "example.com/v0/*"
+// written in the host field splits into Host and Path; a path missing its
+// leading "/" gains one; a path that means "any path" ("*", "/", "/*")
+// collapses to empty, which makes the rule a plain host rule - important
+// because a deny on "example.com/*" must close the host at connection level,
+// and only a rule WITHOUT a path does that.
+func normalizeEgressPath(r *EgressRule) {
+	if i := strings.IndexByte(r.Host, '/'); i >= 0 {
+		if r.Path == "" {
+			r.Path = r.Host[i:]
+		}
+		r.Host = r.Host[:i]
+	}
+	if r.Path != "" && !strings.HasPrefix(r.Path, "/") {
+		r.Path = "/" + r.Path
+	}
+	switch r.Path {
+	case "/", "/*", "/**":
+		r.Path = ""
 	}
 }
 
@@ -126,6 +172,18 @@ func (p *Policy) Validate() error {
 	if !p.Posture.validPosture() {
 		return fmt.Errorf("policy %q: invalid posture %q", p.Name, p.Posture)
 	}
+	// The fall-through defaults must each be a defined action. Normalize only
+	// fills an EMPTY default; a non-empty but invalid one (e.g. `exec: 0`) would
+	// otherwise reach the kernel as a nonsense verdict. Reject it here.
+	if !p.Defaults.Exec.valid() {
+		return fmt.Errorf("policy %q: invalid defaults.exec %q", p.Name, p.Defaults.Exec)
+	}
+	if !p.Defaults.FileWrite.valid() {
+		return fmt.Errorf("policy %q: invalid defaults.file_write %q", p.Name, p.Defaults.FileWrite)
+	}
+	if !p.Defaults.Egress.valid() {
+		return fmt.Errorf("policy %q: invalid defaults.egress %q", p.Name, p.Defaults.Egress)
+	}
 	for i, r := range p.Egress {
 		if !r.Action.valid() {
 			return fmt.Errorf("egress[%d]: invalid action %q", i, r.Action)
@@ -137,9 +195,28 @@ func (p *Policy) Validate() error {
 			if _, _, err := net.ParseCIDR(r.CIDR); err != nil {
 				return fmt.Errorf("egress[%d]: bad cidr %q: %w", i, r.CIDR, err)
 			}
+			// A CIDR rule is an address-range match on any port (the LPM trie
+			// keys on the address only). Reject a port here rather than silently
+			// ignore it; a port-specific verdict is an exact host:<ip> rule.
+			if r.Port != 0 {
+				return fmt.Errorf("egress[%d]: cidr %q with port %d is unsupported (a cidr matches the whole range on any port); use an exact host:<ip> rule for a port-specific verdict", i, r.CIDR, r.Port)
+			}
 		}
 		if r.Port < 0 || r.Port > 65535 {
 			return fmt.Errorf("egress[%d]: port %d out of range", i, r.Port)
+		}
+		if r.Path != "" {
+			if r.Host == "" {
+				return fmt.Errorf("egress[%d]: path %q needs a host (a path scopes URLs of one host)", i, r.Path)
+			}
+			// Note: Validate runs on a Normalized policy (Parse normalizes
+			// first), so a path reaching here starts with "/" and is not a
+			// bare any-path. The wildcard is a single trailing "/*"; an
+			// interior or repeated "*" has no defined meaning - reject it
+			// rather than silently match less than the author intended.
+			if star := strings.IndexByte(r.Path, '*'); star >= 0 && (star != len(r.Path)-1 || !strings.HasSuffix(r.Path, "/*")) {
+				return fmt.Errorf("egress[%d]: path %q: \"*\" is only valid as a trailing \"/*\"", i, r.Path)
+			}
 		}
 	}
 	for i, r := range p.Exec {
@@ -159,6 +236,9 @@ func (p *Policy) Validate() error {
 		}
 	}
 	for name, sub := range p.Profiles {
+		if sub == nil {
+			return fmt.Errorf("profile %q: empty (a profile key needs a body)", name)
+		}
 		if err := sub.Validate(); err != nil {
 			return fmt.Errorf("profile %q: %w", name, err)
 		}
@@ -208,18 +288,23 @@ func (p *Policy) DecideExec(id enforcer.FileID, path string) (Action, string) {
 }
 
 // DecideEgress returns the verdict for an outbound connection to ip:port with an
-// optional resolved host. Deny rules are evaluated before allow rules so a deny
-// cannot be shadowed, mirroring the kernel floor. A nil ip with a host matches
-// host rules only.
+// optional resolved host. Rules are ranked deny > quarantine > allow, mirroring
+// the kernel: a deny cannot be shadowed by anything, and a quarantine (held
+// pending approval) cannot be shadowed by an allow. A nil ip with a host
+// matches host rules only.
 func (p *Policy) DecideEgress(ip net.IP, port int, host string) (Action, string) {
-	// deny first
 	for _, r := range p.Egress {
 		if r.Action == Deny && r.matches(ip, port, host) {
 			return Deny, "egress: deny rule"
 		}
 	}
 	for _, r := range p.Egress {
-		if r.Action != Deny && r.matches(ip, port, host) {
+		if r.Action == Quarantine && r.matches(ip, port, host) {
+			return Quarantine, "egress: quarantine rule"
+		}
+	}
+	for _, r := range p.Egress {
+		if r.Action != Deny && r.Action != Quarantine && r.matches(ip, port, host) {
 			return r.Action, "egress: rule"
 		}
 	}
@@ -227,6 +312,15 @@ func (p *Policy) DecideEgress(ip net.IP, port int, host string) (Action, string)
 }
 
 func (r EgressRule) matches(ip net.IP, port int, host string) bool {
+	// A path-scoped deny or quarantine cannot gate a connection: the kernel
+	// (and this connection-level decision) cannot see which path a TLS request
+	// carries, and the host's other paths may be allowed - closing or holding
+	// the connection would take the allowed siblings with it. Both are
+	// enforced where paths are visible, in DecideURL. A path-scoped allow DOES
+	// match here - its paths are unreachable unless the host connection opens.
+	if (r.Action == Deny || r.Action == Quarantine) && r.Path != "" {
+		return false
+	}
 	if r.Port != 0 && r.Port != port {
 		return false
 	}
@@ -243,6 +337,105 @@ func (r EgressRule) matches(ip net.IP, port int, host string) bool {
 		// port-only rule
 		return r.Port != 0
 	}
+}
+
+// DecideURL returns the verdict for one outbound request named by URL, for a
+// decision point that sees the request before it is made (a broker, an
+// approval gate, a cooperative harness). This is where path-scoped rules are
+// enforced: the kernel sees only the connection, but an approval surface sees
+// "https://hacker-news.firebaseio.com/v0/item/1.json" - and once
+// "hacker-news.firebaseio.com/v0/*" is allowed, every item under it passes
+// without another ask. A URL without a scheme is read as https. Deny rules are
+// evaluated before allow rules, mirroring DecideEgress. Dot segments in the
+// path are resolved before matching, so "/v0/../admin" is judged as "/admin".
+func (p *Policy) DecideURL(rawurl string) (Action, string) {
+	host, port, upath, err := splitURL(rawurl)
+	if err != nil || host == "" {
+		// An unparseable target can't be matched against anything: fail closed.
+		return Deny, "url: unparseable"
+	}
+	ip := net.ParseIP(host)
+	for _, r := range p.Egress {
+		if r.Action == Deny && r.matchesURL(ip, host, port, upath) {
+			return Deny, "url: deny rule"
+		}
+	}
+	for _, r := range p.Egress {
+		if r.Action == Quarantine && r.matchesURL(ip, host, port, upath) {
+			return Quarantine, "url: quarantine rule"
+		}
+	}
+	for _, r := range p.Egress {
+		if r.Action != Deny && r.Action != Quarantine && r.matchesURL(ip, host, port, upath) {
+			return r.Action, "url: rule"
+		}
+	}
+	return p.Defaults.Egress, "url: default"
+}
+
+// matchesURL is the URL-level rule match: unlike the connection-level matches,
+// it sees the path, so path-scoped rules (denies and quarantines included)
+// participate.
+func (r EgressRule) matchesURL(ip net.IP, host string, port int, upath string) bool {
+	if r.Port != 0 && r.Port != port {
+		return false
+	}
+	switch {
+	case r.Host != "":
+		if !hostMatch(r.Host, host) {
+			return false
+		}
+		return r.Path == "" || pathMatch(r.Path, upath)
+	case r.CIDR != "":
+		_, n, err := net.ParseCIDR(r.CIDR)
+		return err == nil && ip != nil && n.Contains(ip)
+	default:
+		return r.Port != 0
+	}
+}
+
+// splitURL parses a request URL into hostname, effective port, and a cleaned
+// path. A missing scheme is read as https; a missing port comes from the
+// scheme (https 443, http 80, otherwise 0 = any-port rules only).
+func splitURL(rawurl string) (host string, port int, upath string, err error) {
+	if !strings.Contains(rawurl, "://") {
+		rawurl = "https://" + rawurl
+	}
+	u, err := url.Parse(rawurl)
+	if err != nil {
+		return "", 0, "", err
+	}
+	host = strings.ToLower(u.Hostname())
+	switch {
+	case u.Port() != "":
+		p, perr := strconv.Atoi(u.Port())
+		if perr != nil {
+			return "", 0, "", perr
+		}
+		port = p
+	case u.Scheme == "https":
+		port = 443
+	case u.Scheme == "http":
+		port = 80
+	}
+	upath = u.Path
+	if upath == "" {
+		upath = "/"
+	}
+	// Resolve dot segments so "/v0/../admin" cannot slip through a "/v0/*"
+	// prefix allow; the server would resolve it to "/admin".
+	upath = gopath.Clean(upath)
+	return host, port, upath, nil
+}
+
+// pathMatch matches a rule path pattern against a cleaned URL path: exact, or
+// a trailing "/*" that matches the prefix itself and everything under it.
+func pathMatch(pattern, upath string) bool {
+	if strings.HasSuffix(pattern, "/*") {
+		prefix := pattern[:len(pattern)-2] // "/v0/*" -> "/v0"
+		return upath == prefix || strings.HasPrefix(upath, prefix+"/")
+	}
+	return upath == pattern
 }
 
 // hostMatch matches a rule host against a connection host: exact, or a leading
@@ -262,13 +455,24 @@ func hostMatch(rule, host string) bool {
 	return false
 }
 
-// DecideFileWrite returns the verdict for writing or deleting path. A protected
-// subtree's own Action applies; otherwise the file-write default applies.
+// DecideFileWrite returns the verdict for writing or deleting path. The MOST
+// SPECIFIC (longest) matching subtree rule wins - mirroring the kernel's LPM
+// semantics, so deny /work/.git applies inside allow /work - and on equal
+// specificity a deny wins. With no match, the file-write default applies.
 func (p *Policy) DecideFileWrite(path string) (Action, string) {
+	best := -1
+	var act Action
 	for _, r := range p.File {
-		if underPath(r.Path, path) {
-			return r.Action, "file: protected subtree"
+		if !underPath(r.Path, path) {
+			continue
 		}
+		l := len(strings.TrimSuffix(r.Path, "/"))
+		if l > best || (l == best && r.Action == Deny) {
+			best, act = l, r.Action
+		}
+	}
+	if best >= 0 {
+		return act, "file: protected subtree"
 	}
 	return p.Defaults.FileWrite, "file: default"
 }

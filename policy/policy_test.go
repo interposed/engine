@@ -59,6 +59,22 @@ func TestEgressMetadataDeny(t *testing.T) {
 	}
 }
 
+func TestCIDRWithPortRejected(t *testing.T) {
+	// A cidr rule keys on the address range only; a port on it would be silently
+	// ignored by the kernel, so Validate must reject it rather than lie.
+	p := &Policy{Egress: []EgressRule{{Action: Deny, CIDR: "10.0.0.0/8", Port: 443}}}
+	p.Normalize()
+	if err := p.Validate(); err == nil {
+		t.Fatal("cidr + port: want a validation error, got nil")
+	}
+	// The same cidr without a port is fine.
+	ok := &Policy{Egress: []EgressRule{{Action: Deny, CIDR: "10.0.0.0/8"}}}
+	ok.Normalize()
+	if err := ok.Validate(); err != nil {
+		t.Fatalf("cidr without port: unexpected error %v", err)
+	}
+}
+
 func TestEgressHostWildcard(t *testing.T) {
 	p := &Policy{Egress: []EgressRule{{Action: Allow, Host: "*.anthropic.com"}}}
 	p.Normalize()
@@ -183,4 +199,255 @@ func cmp[T comparable](v, dflt T) T {
 		return dflt
 	}
 	return v
+}
+
+// TestInvalidDefaultActionRejected pins a bug the policy fuzzer found: a
+// non-empty but invalid defaults action (e.g. `exec: 0`) passed Normalize
+// (which only fills empties) and Validate, so the enforcer would compile a
+// nonsense fall-through verdict. Validate must reject it.
+func TestInvalidDefaultActionRejected(t *testing.T) {
+	for _, src := range []string{
+		"defaults:\n  exec: 0\n",
+		"defaults:\n  file_write: maybe\n",
+		"defaults:\n  egress: sometimes\n",
+	} {
+		if _, err := Parse([]byte(src)); err == nil {
+			t.Errorf("Parse(%q) = nil error, want rejection of the invalid default", src)
+		}
+	}
+}
+
+// TestNilProfileRejectedNotPanic pins a crash the fuzzer found: a profile key
+// with no body (`profiles:\n foo:`) yielded a nil sub-policy that Normalize
+// dereferenced, panicking the loader before Validate could run. It must be a
+// clean error, never a panic.
+func TestNilProfileRejectedNotPanic(t *testing.T) {
+	if _, err := Parse([]byte("profiles:\n  empty:\n")); err == nil {
+		t.Fatal("Parse of a nil-bodied profile = nil error, want rejection")
+	}
+}
+
+// TestEgressHostPathSpellingSplits pins that the natural spelling
+// "example.com/v0/*" in the host field normalizes into Host + Path, and that
+// an any-path spelling collapses to a plain host rule.
+func TestEgressHostPathSpellingSplits(t *testing.T) {
+	p := &Policy{Egress: []EgressRule{
+		{Action: Allow, Host: "example.com/v0/*"},
+		{Action: Deny, Host: "evil.com/*"},
+	}}
+	p.Normalize()
+	if r := p.Egress[0]; r.Host != "example.com" || r.Path != "/v0/*" {
+		t.Errorf("rule 0 = host %q path %q, want example.com + /v0/*", r.Host, r.Path)
+	}
+	if r := p.Egress[1]; r.Host != "evil.com" || r.Path != "" {
+		t.Errorf("rule 1 = host %q path %q, want evil.com with empty path (any-path collapses)", r.Host, r.Path)
+	}
+	if err := p.Validate(); err != nil {
+		t.Fatalf("unexpected validation error: %v", err)
+	}
+}
+
+// TestDecideURLPathPrefixAllowsSiblings pins the one-approval-covers-the-batch
+// behaviour: with hacker-news.firebaseio.com/v0/* allowed once, every item
+// endpoint under it passes without another ask, while paths outside the prefix
+// and other hosts still fall to the default deny.
+func TestDecideURLPathPrefixAllowsSiblings(t *testing.T) {
+	p := &Policy{Egress: []EgressRule{
+		{Action: Allow, Host: "hacker-news.firebaseio.com/v0/*"},
+	}}
+	p.Normalize()
+	cases := map[string]Action{
+		"https://hacker-news.firebaseio.com/v0/topstories.json":  Allow,
+		"https://hacker-news.firebaseio.com/v0/item/1.json":      Allow,
+		"https://hacker-news.firebaseio.com/v0/item/2.json":      Allow,
+		"hacker-news.firebaseio.com/v0/item/3.json":              Allow, // scheme-less spelling
+		"https://hacker-news.firebaseio.com/v0":                  Allow, // the prefix itself
+		"https://hacker-news.firebaseio.com/admin":               Deny,
+		"https://hacker-news.firebaseio.com/":                    Deny,
+		"https://evil.example/v0/item/1.json":                    Deny,
+	}
+	for rawurl, want := range cases {
+		if a, _ := p.DecideURL(rawurl); a != want {
+			t.Errorf("%s = %q, want %q", rawurl, a, want)
+		}
+	}
+}
+
+// TestDecideURLDenyBeforeAllow pins that a path-scoped deny wins over a
+// broader allow of the same host, mirroring the connection-level ordering.
+func TestDecideURLDenyBeforeAllow(t *testing.T) {
+	p := &Policy{Egress: []EgressRule{
+		{Action: Allow, Host: "api.example.com"},
+		{Action: Deny, Host: "api.example.com", Path: "/admin/*"},
+	}}
+	p.Normalize()
+	if a, _ := p.DecideURL("https://api.example.com/admin/users"); a != Deny {
+		t.Errorf("admin path = %q, want deny (deny must win)", a)
+	}
+	if a, _ := p.DecideURL("https://api.example.com/v1/data"); a != Allow {
+		t.Errorf("sibling path = %q, want allow", a)
+	}
+}
+
+// TestDecideURLDotSegmentsCleaned pins that "/v0/../admin" is judged as
+// "/admin": the server resolves dot segments, so the matcher must too, or a
+// prefix allow becomes a bypass.
+func TestDecideURLDotSegmentsCleaned(t *testing.T) {
+	p := &Policy{Egress: []EgressRule{
+		{Action: Allow, Host: "api.example.com", Path: "/v0/*"},
+	}}
+	p.Normalize()
+	if a, _ := p.DecideURL("https://api.example.com/v0/../admin"); a != Deny {
+		t.Errorf("dot-segment escape = %q, want deny", a)
+	}
+	if a, _ := p.DecideURL("https://api.example.com/v0/x/../y.json"); a != Allow {
+		t.Errorf("dot segment inside the prefix = %q, want allow (resolves to /v0/y.json)", a)
+	}
+}
+
+// TestDecideURLWildcardHostWithPath pins that a "*." host wildcard composes
+// with a path prefix, and that port rules apply to the URL's effective port
+// (explicit, or the scheme default).
+func TestDecideURLWildcardHostWithPath(t *testing.T) {
+	p := &Policy{Egress: []EgressRule{
+		{Action: Allow, Host: "*.firebaseio.com", Path: "/v0/*", Port: 443},
+	}}
+	p.Normalize()
+	if a, _ := p.DecideURL("https://hacker-news.firebaseio.com/v0/item/1.json"); a != Allow {
+		t.Errorf("wildcard host + path = %q, want allow", a)
+	}
+	if a, _ := p.DecideURL("http://hacker-news.firebaseio.com/v0/item/1.json"); a != Deny {
+		t.Errorf("http (port 80) = %q, want deny (rule is port 443)", a)
+	}
+	if a, _ := p.DecideURL("https://firebaseio.com/v0/item/1.json"); a != Deny {
+		t.Errorf("apex host = %q, want deny (\"*.\" needs a leading label)", a)
+	}
+}
+
+// TestDecideURLUnparseableFailsClosed pins that a target the matcher cannot
+// read is denied, never defaulted open.
+func TestDecideURLUnparseableFailsClosed(t *testing.T) {
+	p := &Policy{Defaults: Defaults{Egress: Allow}}
+	p.Normalize()
+	if a, reason := p.DecideURL("https://%zz/"); a != Deny {
+		t.Errorf("unparseable url = %q (%s), want deny", a, reason)
+	}
+	if a, _ := p.DecideURL(""); a != Deny {
+		t.Errorf("empty url = %q, want deny", a)
+	}
+}
+
+// TestPartialPathDenyDoesNotCloseHost pins the connection-level translation: a
+// deny scoped to a path must not deny the host's connections (the sibling
+// paths may be allowed; the deny is enforced in DecideURL where paths are
+// visible).
+func TestPartialPathDenyDoesNotCloseHost(t *testing.T) {
+	p := &Policy{Egress: []EgressRule{
+		{Action: Allow, Host: "api.example.com"},
+		{Action: Deny, Host: "api.example.com", Path: "/admin/*"},
+	}}
+	p.Normalize()
+	if a, _ := p.DecideEgress(nil, 443, "api.example.com"); a != Allow {
+		t.Errorf("connection = %q, want allow (a partial-path deny must not close the host)", a)
+	}
+	// And a path-scoped ALLOW does open the host at connection level - its
+	// paths are unreachable otherwise.
+	q := &Policy{Egress: []EgressRule{
+		{Action: Allow, Host: "api.example.com", Path: "/v0/*"},
+	}}
+	q.Normalize()
+	if a, _ := q.DecideEgress(nil, 443, "api.example.com"); a != Allow {
+		t.Errorf("connection under path allow = %q, want allow", a)
+	}
+}
+
+// TestValidatePathRules pins the structural rules for paths: a path needs a
+// host, never a cidr, and "*" is only a trailing "/*".
+func TestValidatePathRules(t *testing.T) {
+	bad := []Policy{
+		{Egress: []EgressRule{{Action: Allow, CIDR: "10.0.0.0/8", Path: "/v0/*"}}},
+		{Egress: []EgressRule{{Action: Allow, Path: "/v0/*"}}},
+		{Egress: []EgressRule{{Action: Allow, Host: "example.com", Path: "/v0/*.json"}}},
+	}
+	for i := range bad {
+		bad[i].Normalize()
+		if err := bad[i].Validate(); err == nil {
+			t.Errorf("bad[%d]: want a validation error, got nil", i)
+		}
+	}
+}
+
+// TestDecideFileWriteMostSpecificWins pins the LPM-mirroring semantics: the
+// longest matching subtree rule decides, so a deny nested inside an allowed
+// workspace protects its corner regardless of rule order, and a deny wins a
+// same-path tie.
+func TestDecideFileWriteMostSpecificWins(t *testing.T) {
+	p := &Policy{File: []FileRule{
+		{Action: Deny, Path: "/work/.git"},
+		{Action: Allow, Path: "/work"},
+	}}
+	p.Normalize()
+	if a, _ := p.DecideFileWrite("/work/src/main.go"); a != Allow {
+		t.Errorf("workspace file = %q, want allow", a)
+	}
+	if a, _ := p.DecideFileWrite("/work/.git/HEAD"); a != Deny {
+		t.Errorf("nested protected file = %q, want deny (more specific rule)", a)
+	}
+	if a, _ := p.DecideFileWrite("/etc/passwd"); a != Deny {
+		t.Errorf("unlisted path = %q, want deny (default)", a)
+	}
+	// Same-specificity tie: deny wins whatever the order.
+	q := &Policy{File: []FileRule{
+		{Action: Allow, Path: "/data"},
+		{Action: Deny, Path: "/data/"},
+	}}
+	q.Normalize()
+	if a, _ := q.DecideFileWrite("/data/x"); a != Deny {
+		t.Errorf("tied rules = %q, want deny", a)
+	}
+}
+
+// TestDecideEgressQuarantineRank pins the rank deny > quarantine > allow: a
+// quarantine (held pending approval) cannot be shadowed by an allow of the
+// same address, and a written deny cannot be weakened to a quarantine.
+func TestDecideEgressQuarantineRank(t *testing.T) {
+	p := &Policy{Defaults: Defaults{Egress: Allow}, Egress: []EgressRule{
+		{Action: Allow, CIDR: "10.0.0.0/8"},
+		{Action: Quarantine, CIDR: "10.1.0.0/16"},
+		{Action: Deny, CIDR: "10.1.2.0/24"},
+	}}
+	p.Normalize()
+	if err := p.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	if a, _ := p.DecideEgress(net.ParseIP("10.1.9.9"), 443, ""); a != Quarantine {
+		t.Errorf("10.1.9.9 = %q, want quarantine (must outrank the broader allow)", a)
+	}
+	if a, _ := p.DecideEgress(net.ParseIP("10.1.2.3"), 443, ""); a != Deny {
+		t.Errorf("10.1.2.3 = %q, want deny (a deny is absolute, quarantine never weakens it)", a)
+	}
+	if a, _ := p.DecideEgress(net.ParseIP("10.9.9.9"), 443, ""); a != Allow {
+		t.Errorf("10.9.9.9 = %q, want allow", a)
+	}
+}
+
+// TestDecideURLQuarantinePathScoped pins that a path-scoped quarantine holds
+// its own paths at the URL layer, leaves the host's sibling paths to the host
+// allow, and does not gate the connection level, where paths are invisible -
+// mirroring how a path-scoped deny behaves.
+func TestDecideURLQuarantinePathScoped(t *testing.T) {
+	p := &Policy{Egress: []EgressRule{
+		{Action: Allow, Host: "api.example.com"},
+		{Action: Quarantine, Host: "api.example.com", Path: "/admin/*"},
+	}}
+	p.Normalize()
+	if a, _ := p.DecideURL("https://api.example.com/admin/users"); a != Quarantine {
+		t.Errorf("admin path = %q, want quarantine (held for approval)", a)
+	}
+	if a, _ := p.DecideURL("https://api.example.com/v1/data"); a != Allow {
+		t.Errorf("sibling path = %q, want allow", a)
+	}
+	if a, _ := p.DecideEgress(nil, 443, "api.example.com"); a != Allow {
+		t.Errorf("connection level = %q, want allow (the hold lives at the URL layer)", a)
+	}
 }
