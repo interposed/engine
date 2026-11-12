@@ -21,6 +21,16 @@ are written and marked, not yet executed.
 | `policy.TestValidateRejects` | malformed policy refused (no fall-open) |
 | `policy.TestRoundTrip` | YAML survives marshal→parse in verdicts |
 | `policy.TestShippedProfilesValid` | every shipped profile loads + validates |
+| `policy.TestDecideURL*` (6) | URL-path rules: `host/v0/*` covers siblings in one verdict, path deny/quarantine wins inside a host allow, dot segments resolved (`/v0/../admin` judged as `/admin`), wildcard host + path composes, unparseable fails closed |
+| `policy.TestDecideEgressQuarantineRank` | rank deny > quarantine > allow at the connection level |
+| `policy.TestDecideURLQuarantinePathScoped` | a path-scoped quarantine holds at the URL layer only, like a path-scoped deny |
+| `policy.TestDecideFileWrite*` | longest-prefix file-write decisions, deny on tie |
+| `policy.FuzzParse` + Decide-surface fuzz | no panic / no fall-open on arbitrary policy and URL input (found 2 real bugs when introduced) |
+| `compile.TestCompileEgressDenyFirst` / `PathScopedDenyStaysOutOfKernelMaps` / `QuarantineEgress` | kernel-map compilation: deny first, path-scoped deny and quarantine excluded (DecideURL-only), host/CIDR quarantine passed through for verdict 3 |
+| `compile.TestCompileFileRulesAndDefault` | file path rules + fail-closed write default reach the loader |
+| `loader.TestPlanHostEgress*` (5) | host resolution planning: port vs route, allow < quarantine < deny write order on shared-address collisions, wildcards reported not dropped, failures reported |
+| `loader.TestDNSNameKey*` / `TestFilePathKeys*` / `TestPreauthTargets*` | LPM key encodings: reversed-name exact vs wildcard, exact + subtree file keys, preauth target forms (dev+ino, addr + NAT64 twin, DNS names refused) |
+| `runner.*` / `cmd.TestApprove*` | runtime gate seams + the basic approval prompt (every non-explicit answer is a deny) |
 | `compose.TestTiers` / `TestCoreIsFailClosed` / `TestValidateCatchesNil` | composition states + fail-closed default |
 
 ## Kernel layer (the VM matrix)
@@ -30,11 +40,15 @@ verdict. The harness lives under `test/integration` (build tag `linux &&
 integration`, so the Mac build skips it) and drives the real `loader/` against a
 live kernel. The IDs are referenced from `HARDENING.md`.
 
-**Status (2026-11-10):** green on **Linux 6.12.107 (Debian 13)** and **Linux
-7.0.0-27 (Ubuntu 26.04)** — 19 behavioral cases pass, io_uring skipped. Full
-results, the three defects this layer caught, and the remaining gaps are in
-[`TESTMATRIX.md`](TESTMATRIX.md). The gate below still holds: the matrix is two
-kernels, not yet the full 6.1+ spread.
+**Status (2026-11-12):** green on **Linux 6.12.113 (Debian 13)** and **Linux
+7.0.0-38 (Ubuntu)** — **50 behavioral cases pass, 0 skipped**, run **in
+parallel on both kernels on every change**. The suite now covers the full
+egress layer (infra floor, CIDR tries, resolved hosts, the learned set, the
+in-kernel DNS observer, SNI deny), file-write path rules, scoped TTL
+approvals, quarantine-as-held (verdict 3), and SCM_RIGHTS fd passing. Full
+case-by-case results, the five defects this layer caught, and the remaining
+gaps are in [`TESTMATRIX.md`](TESTMATRIX.md). The gate below still holds: the
+matrix is two kernels, not yet the full 6.1+ spread.
 
 ### #long-path (C1)
 Build a directory tree whose absolute path is ≥ 300 bytes. Copy a payload in and

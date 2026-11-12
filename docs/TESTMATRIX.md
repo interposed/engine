@@ -6,14 +6,15 @@ proven, on which kernels. This is the evidence behind the public-tag gate in
 matrix.** Verifier-valid is necessary, not sufficient; the behavioral column is
 the real gate.
 
-Updated 2026-11-10.
+Updated 2026-11-12. The two kernels run **in parallel on every change**; a
+change is not green until both columns are.
 
 ## Kernels
 
 | Role | OS | Kernel | clang | BPF-LSM | Objects | Loader load + attach | Behavioral |
 |---|---|---|---|---|---|---|---|
-| Compile host / run | Debian 13 (trixie) | `6.12.113+deb13-amd64` | 19.1.7 | on | built here | ✓ all progs attach | **22 pass, 0 skip** |
-| CO-RE portability | Ubuntu (7.0) | `7.0.0-27-generic` | — (ran the Debian-built CO-RE objects) | on | from 6.12 | ✓ all progs attach | **22 pass, 0 skip** |
+| Compile host / run | Debian 13 (trixie) | `6.12.113+deb13-amd64` | 19.1.7 | on | built here | ✓ all progs attach | **50 pass, 0 skip** |
+| CO-RE portability | Ubuntu | `7.0.0-38-generic` | — (ran the Debian-built CO-RE objects) | on | from 6.12 | ✓ all progs attach | **50 pass, 0 skip** |
 
 One build of the objects, compiled on 6.12, loaded and ran on both 6.12 and 7.0
 via CO-RE — no per-kernel recompile. Both boxes were **running the production
@@ -24,7 +25,8 @@ pinned). Zero disruption.
 
 ## What the matrix caught (why it exists)
 
-The behavioral layer found three defects the verifier alone could not:
+The behavioral layer found five defects the verifier alone (or one kernel
+alone) could not:
 
 1. **Identity bitmask contract bug.** `ID_DENIED` was `3` in the BPF enum but
    the Go side writes the bit `1<<2 = 4`; `4 & 3 == 0`, so the deny check
@@ -38,9 +40,23 @@ The behavioral layer found three defects the verifier alone could not:
    directly is an unbounded scalar at program exit; 7.0's stricter verifier
    rejects it (6.12 accepted it). Fixed to return a constant in-range deny
    (`lsm_ret`).
+4. **Quarantine egress compiled to allow.** The verdict mapping defaulted to
+   `1` (allow) and only a `Deny` flipped it, so a policy line saying
+   `quarantine: host` silently **opened** the host at the kernel. Fixed with
+   kernel verdict `3`: held — denied, event emitted, openable only by a
+   scoped preauth grant, never by an allow source
+   (`TestQuarantineEgressHeldUntilPreauth`).
+5. **`udp_recvmsg` arity changed on 7.x.** The DNS-observer fexit programs
+   read the function's return value as "the ctx slot after the last
+   argument"; 7.x dropped `udp_recvmsg`'s `addr_len` parameter, so that slot
+   no longer exists and 7.0's verifier rejected the whole net object — on a
+   7.x box the loader failed closed and nothing attached. Fixed by reading
+   the return via `bpf_get_func_ret()`, which is arity-independent. Invisible
+   on 6.12; caught only because both kernels run on every change.
 
-The first two were invisible on a verifier-only run; the third was invisible on
-6.12. That is the whole argument for the matrix.
+The first two were invisible on a verifier-only run; the third and fifth were
+invisible on 6.12; the fourth was invisible to the verifier entirely (a wrong
+map value loads fine). That is the whole argument for the matrix.
 
 ## Behavioral cases (both kernels)
 
@@ -67,6 +83,60 @@ The first two were invisible on a verifier-only run; the third was invisible on
 | `LongPathEnforced` | a denied payload under a >300-byte path denies on exec and on watched write | **C1** |
 | `NetlinkRestricted` | watched `NETLINK_NETFILTER` (SOCK_DGRAM) denied; `NETLINK_ROUTE` allowed | **H4** net-side |
 | `RtnetlinkRawAllowed` | rtnetlink `NETLINK_ROUTE` over `SOCK_RAW` allowed (ip/ss/getaddrinfo path); `NETLINK_NETFILTER` over `SOCK_RAW` still denied | **H4** net-side |
+
+Egress layer (floor, CIDR, resolved hosts, learned set):
+
+| Test | Proves | Finding |
+|---|---|---|
+| `EgressInfraFloorMetadataDenied` | link-local floor (169.254/16, fe80::/10) denied even under default-allow + explicit allow — SSRF-to-metadata closed by construction | floor |
+| `EgressCIDRDenied` | a CIDR deny blocks every address in the range | egress |
+| `EgressCIDRDenyBeatsExactAllow` | a CIDR deny cannot be shadowed by a more specific exact allow (deny trie first) | rank |
+| `EgressCIDRAllowUnderDefaultDeny` | a CIDR allow opens its range under default-deny; outside stays closed | egress |
+| `EgressHostRuleResolvedDenyBlocks` | a hostname deny resolves to exact ip:port denies | resolve |
+| `EgressHostRouteAnyPortDenyBlocks` | a portless host deny becomes a /32–/128 route denied on any port | resolve |
+| `EgressHostDenyBeatsHostAllowSameAddr` | shared-CDN collision: allow + deny names resolving to one address → deny wins | rank |
+| `EgressHostWildcardReportedNotDropped` | a `*.` host rule is reported unresolvable, never silently dropped | fail-closed |
+| `EgressLearnedIPOpensAddressUnderDefaultDeny` | the learned (containment) set opens exactly the learned address | learned |
+| `ForgetIPReclosesAddress` | forgetting a learned address re-closes it | learned |
+
+In-kernel DNS observer and TLS SNI:
+
+| Test | Proves | Finding |
+|---|---|---|
+| `DNSObserverLearnsAllowedName` | a UDP DNS answer for an allowed name is parsed in-kernel and its addresses land in the learned set | observer |
+| `DNSObserverIgnoresUnallowedName` | an answer for a name not in the allow patterns learns nothing | observer |
+| `DNSObserverWildcardLearns` | `*.example.com` learns a subdomain's answer; the bare apex does not match | observer |
+| `DNSObserverRequiresResolverPort` | only src-port-53 traffic is parsed — a non-resolver peer cannot feed the learned set | spoof bar |
+| `SNIDenyBlocksClientHello` | a TLS ClientHello carrying a denied SNI is blocked at sendmsg | SNI |
+| `SNIDenyWildcard` | a wildcard SNI deny blocks subdomains, not the apex | SNI |
+| `SNIDenyCaseInsensitive` | SNI matching is case-folded | SNI |
+
+File-write path rules:
+
+| Test | Proves | Finding |
+|---|---|---|
+| `FileWriteAllowedSubtree` | an allowed subtree opens writes inside it; outside stays denied (fail-closed default) | paths |
+| `FileWriteDenyMoreSpecificBeatsAllow` | longest prefix wins: a deny inside an allowed subtree holds (`/work/.git` inside `/work`) | rank |
+| `FileUnlinkFollowsPathRules` | unlink is gated by the same path rules as write | paths |
+| `FileRenameNeedsBothEnds` | rename requires both the source and destination to be writable | paths |
+| `FileWriteDefaultAllow` | default-allow writes pass except where a deny path rule holds | posture |
+
+Scoped TTL approvals (preauth) and quarantine:
+
+| Test | Proves | Finding |
+|---|---|---|
+| `PreAuthExecScopedToPidAndExpiry` | a grant opens exactly one pid's exec of one inode; a fresh pid is not covered; an expired grant is dead at the hook | preauth |
+| `PreAuthEgressOpensDefaultDenyNotWrittenDeny` | a connect grant opens default-deny for the granted pid; a grant on an explicitly denied address stays blocked (deny is absolute) | rank |
+| `PreAuthFileWriteOpensProtectedFile` | a write grant on an inode opens it for the granted pid under write default-deny | preauth |
+| `QuarantineEgressHeldUntilPreauth` | an egress quarantine (kernel verdict 3) blocks even under default-ALLOW; only a scoped grant opens it; a fresh pid stays blocked | quarantine |
+| `QuarantineCIDRHeldAndDenyStillAbsolute` | a quarantined CIDR holds and opens per grant; a narrower written deny inside it refuses the same grant (longest prefix, deny absolute) | quarantine |
+
+SCM_RIGHTS fd passing:
+
+| Test | Proves | Finding |
+|---|---|---|
+| `SCMRightsSocketRefused` | a watched task may not receive a socket fd (pre-connected egress laundering); the fd is stripped, receiver sees MSG_CTRUNC | fd-pass |
+| `SCMRightsWriteFdFollowsPathRules` | a received write fd is judged by the same path rules as file_open; read-only fds pass | fd-pass |
 
 C1 (long-path `d_path` fail-closed) is now closed by `LongPathEnforced` (above):
 exec of a denied inode buried under a >300-byte path and a watched write at
