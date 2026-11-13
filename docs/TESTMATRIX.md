@@ -6,18 +6,27 @@ proven, on which kernels. This is the evidence behind the public-tag gate in
 matrix.** Verifier-valid is necessary, not sufficient; the behavioral column is
 the real gate.
 
-Updated 2026-11-12. The two kernels run **in parallel on every change**; a
-change is not green until both columns are.
+Updated 2026-11-12. The kernels run **in parallel on every change**; a change is
+not green until every row is.
 
 ## Kernels
 
 | Role | OS | Kernel | clang | BPF-LSM | Objects | Loader load + attach | Behavioral |
 |---|---|---|---|---|---|---|---|
 | Compile host / run | Debian 13 (trixie) | `6.12.113+deb13-amd64` | 19.1.7 | on | built here | ✓ all progs attach | **50 pass, 0 skip** |
-| CO-RE portability | Ubuntu | `7.0.0-38-generic` | — (ran the Debian-built CO-RE objects) | on | from 6.12 | ✓ all progs attach | **50 pass, 0 skip** |
+| CO-RE portability | Debian 13 | `6.12.107+deb13-amd64` | — (ran the Debian-built CO-RE objects) | on | from 6.12 | ✓ all progs attach | **77 pass, 0 skip** (incl. the run-1/2/3 audit sets) |
+| CO-RE portability | Ubuntu | `7.0.0-38-generic` | — (CO-RE objects) | on | from 6.12 | ✓ all progs attach | **77 pass, 0 skip** |
+| CO-RE portability | Fedora 44 | `7.1.7-200.fc44-amd64` | — (CO-RE objects) | on (bpf in the LSM list alongside SELinux) | from 6.12 | ✓ all progs attach | **77 pass, 0 skip** |
 
-One build of the objects, compiled on 6.12, loaded and ran on both 6.12 and 7.0
-via CO-RE — no per-kernel recompile. Both boxes were **running the production
+One build of the objects, compiled on 6.12, loaded and ran across 6.12, 7.0, and
+7.1 via CO-RE — no per-kernel recompile. The 70-count rows include the
+security-audit regression sets from run-1 (eight behavioral repros for candidate
+findings), run-2 (the first-pass fix regressions), and run-3 (the degraded-walk,
+write-at-write-time, and preauth-inode-invalidation regressions), all of which
+produced identical results on all three kernels. Fedora runs SELinux as its
+primary LSM with `bpf` also enabled, and the enforcer's programs load and attach
+there cleanly — the earlier Fedora "verifier rejects the LSM prog" note is
+resolved on 7.1. Both boxes were **running the production
 interpose daemon at the same time**; the loader attached its programs alongside
 and detached cleanly, with the daemon's pid and its own LSM program count
 unchanged before and after and no program of ours left attached (nothing is
@@ -146,6 +155,31 @@ The io_uring row is no longer a skip: a self-contained driver issues real
 `IORING_OP_CONNECT` / `IORING_OP_OPENAT` SQEs (no liburing, so nothing is
 installed on the live boxes) and reads `cqe.res == -EPERM`. A host with io_uring
 disabled returns an INCONCLUSIVE skip, never a false pass.
+
+Run-3 regressions (the re-audit, both waves):
+
+| Test | Proves | Finding |
+|---|---|---|
+| `FixDegradedWalkGatesEgress` | with the watch set degraded, a descendant absent from the map is still gated on egress by the real_parent walk | effective-watch |
+| `FixDegradedWalkGatesSelfProtect` | the same degraded descendant still cannot signal a protected (daemon) pid - the self-protection hooks use the effective-watch helper | effective-watch |
+| `FixDegradedWalkGatesIOUring` | the same degraded descendant's io_uring connect is still blocked - the io_uring hooks use it too | effective-watch |
+| `FixTaskStorageGatesEgress` | a descendant marked only in task-local storage (evicted from the map, degraded cleared) is still gated on egress - the overflow/orphan-proof mark | task-storage |
+| `FixTaskStorageGatesSelfProtect` | the same task-marked descendant still cannot signal a protected pid - task storage carries the mark across reparenting | task-storage |
+| `FixTaskStorageGatesThread` | a non-leader THREAD of a task-marked descendant is gated too - each thread gets its own task mark at creation | task-storage |
+| `FixSealedWriteThroughOpenFd` | a fd opened before the seal, written by write(2) and io_uring `OP_WRITE`, is refused - the seal holds at write time via `file_permission` | write-at-write-time |
+| `FixUnsealedWriteThroughOpenFdAllowed` | a watched write to an unsealed inode still passes - `file_permission` is a seal check, not a write ban | write-at-write-time |
+| `FixSealedMmapAndTruncateDenied` | the seal also refuses a writable shared `mmap`, an `ftruncate(2)`, and an `mprotect` upgrade through a pre-seal fd (`mmap_file`, `file_truncate`, `file_mprotect`) | write-at-write-time |
+| `FixPreauthDroppedWhenInodeFreed` | unlinking a file drops every preauth grant resolved to its inode (across tgids); an unrelated grant is untouched | preauth-inode |
+| `FixPreauthDroppedOnRenameOverAndUnwatched` | the drop also covers rename-over and an unwatched unlinker (keyed on the inode, not the tgid) | preauth-inode |
+| `FixApprovedDeleteHonored` | a pre-authorized delete is still allowed - the grant is consulted before it is dropped (the drop runs only after the remove is permitted) | preauth-inode |
+| `FixConfidentialReadDenied` | a `confidential` file is unreadable by a watched process via a fresh open, a read or mmap through a pre-seal fd, and an fd-pass; an unwatched process still reads it | read-confidentiality |
+
+Each run-3 fix was checked with a negative control (the fix reverted on the box,
+the test observed to fail) so none of them is a test that cannot fail. The
+task-storage cases evict the child from the fast-path map and clear the degraded
+flag before it acts, so the gating they observe can only come from the task-local
+mark; the degraded-walk cases program the degraded flag and a watched ancestor,
+then act from a descendant proven absent from the map, so only the walk can gate.
 
 ## In detail — what each mechanism proves
 

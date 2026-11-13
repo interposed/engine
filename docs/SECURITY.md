@@ -16,9 +16,19 @@ unknown is held; allow and deny are applied without a prompt.
 
 ## What it does not defend (stated plainly)
 
-- **Read confidentiality.** Coercive-lite governs what an agent can *change* and
-  *reach*, not what it can read. Non-denied reads are not gated. Denied
-  files are denied on read.
+- **Read confidentiality is opt-in, off by default.** Coercive-lite governs what
+  an agent can *change* and *reach*; ordinary reads are not gated, and a `file`
+  deny write-protects a file without hiding its contents. To keep a watched agent
+  out of a secret's contents, mark the rule `confidential`: that seals the inode
+  read-denied, so a watched process cannot open, be handed, map, or read it
+  (through a fresh open or an fd that predates the seal), while the daemon and
+  operator keep their own access. An `exec` deny blocks a binary's open entirely.
+  Reads of everything not sealed are not gated.
+- **Policy integrity.** The core loads a plain local policy file and trusts it; it
+  does not sign or verify it. The watched agent cannot choose or edit the policy,
+  but protecting it from the machine's own operator - an org-signed roster an
+  individual root cannot weaken - is a platform concern, wired behind the
+  `PolicySource` seam.
 - **A hostile root.** Root on the host can unload kernel programs and edit maps.
   The core *raises the cost* (root-proof mode gates detach and daemon-kill, maps
   are pinned, `stop_protect` can default on) but does not claim to stop a
@@ -53,8 +63,11 @@ rather than a given.
   with `--approve` on a terminal, resolved by a basic allow/deny prompt where a
   refusal or no answer still denies. Unconfigured map → deny.
 - **OBSERVE** records a policy deny as a would-deny and allows it through, for
-  rollout. Integrity denials (self-protection, deny, path-unresolvable)
-  stay hard in either posture.
+  rollout. Integrity denials stay hard in either posture: self-protection, an
+  inode deny (exec/file), an unresolvable path, and the link-local / cloud-
+  metadata egress floor are enforced even in OBSERVE. A written egress policy
+  deny (an explicit allow/deny of a host, CIDR, or address) is a policy deny:
+  OBSERVE records it and allows it through, like any policy deny.
 
 ## Reporting
 

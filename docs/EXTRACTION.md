@@ -13,7 +13,7 @@ daemon consumes the core as a dependency without giving away what it sells.
 | Default seam impls (file policy, OCSF sink, anon identity, fail-closed gate) | **core (open)** | runs standalone |
 | `IdentityResolver` reference (aauth-go) | **open, separate module** | aauth-go is already open |
 | `ApprovalGate` reference (human gate) | **open, separate module** | carve the interface + a reference |
-| Agent memory / continuity | **later, optional** | the quattro seam |
+| Agent memory / continuity | **later, optional** | the optional memory seam |
 | Org, signed grants, entitlement | **private** | plugs a signed-roster `PolicySource` |
 | Fleet console, approvals inbox, enrollment | **private** | the product |
 | Vault, hosted plane, sandbox + microVM tiers | **private** | the product |
@@ -33,7 +33,7 @@ platform plugs into the same seams the open defaults do.
    - `AuditSink` → the hash-chained, Ed25519-signed SIEM stream.
    - `IdentityResolver` → the org resolver over aauth-go + the roster.
    - `ApprovalGate` → the fleet approval ceremony (hardware key).
-3. It composes with `compose.Trio(...)` (or Quattro) and runs the core enforcer.
+3. It composes with `compose.Core(...)` (optionally `.WithMemory(...)`) and runs the enforcer.
 4. The core stays honest because the product runs on it, not beside it.
 
 ## Sequencing (from the plan, adjusted for "work only in core")
