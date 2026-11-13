@@ -94,14 +94,35 @@ func TestObserveRecordsAsObserve(t *testing.T) {
 	}
 }
 
-func TestNonExecIsAuditedNotClassified(t *testing.T) {
+// A non-exec event reaches userspace only because the backend refused it
+// (enforce) or would have (observe, WouldDeny). The audit must say so: a
+// kernel-denied operation recorded as "allow" was the run-4 audit finding
+// core:audit-stream:nonexec-deny-labeled-allow, observed live on 6.12 and 7.0.
+func TestNonExecDenyRecordedAsDeny(t *testing.T) {
 	c, _, sink := testConfig(t, false, nil)
 	c.handle(context.Background(), &enforcer.Event{Kind: enforcer.KindConnect, Target: "1.1.1.1:443"})
 	if len(sink.evs) != 1 {
 		t.Fatalf("non-exec event not audited (%d sink writes)", len(sink.evs))
 	}
-	if sink.evs[0].Disposition != "" {
-		t.Fatalf("non-exec event got a disposition %q; runner v1 classifies exec only", sink.evs[0].Disposition)
+	if sink.evs[0].Disposition != enforcer.DispDeny {
+		t.Fatalf("enforce-posture non-exec denial recorded as %q, want deny", sink.evs[0].Disposition)
+	}
+}
+
+func TestNonExecObserveWouldDenyRecordedAsObserve(t *testing.T) {
+	c, _, sink := testConfig(t, false, nil)
+	c.handle(context.Background(), &enforcer.Event{Kind: enforcer.KindFileDelete, Target: "/tmp/x", WouldDeny: true})
+	if sink.evs[0].Disposition != enforcer.DispObserve {
+		t.Fatalf("observe would-deny recorded as %q, want observe", sink.evs[0].Disposition)
+	}
+}
+
+// A backend that already classified its event keeps its label.
+func TestNonExecBackendDispositionPreserved(t *testing.T) {
+	c, _, sink := testConfig(t, false, nil)
+	c.handle(context.Background(), &enforcer.Event{Kind: enforcer.KindFileWrite, Target: "/tmp/y", Disposition: enforcer.DispAllow})
+	if sink.evs[0].Disposition != enforcer.DispAllow {
+		t.Fatalf("pre-labeled event rewritten to %q, want allow preserved", sink.evs[0].Disposition)
 	}
 }
 
