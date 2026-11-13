@@ -29,14 +29,19 @@
 #include <sys/wait.h>
 #include <sys/un.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <linux/io_uring.h>
 #include <linux/netlink.h>
+#include <linux/rtnetlink.h>
 #include <stdint.h>
 #include <limits.h>
 
+#ifndef SOCK_DCCP
+#define SOCK_DCCP 6
+#endif
 #define BLOCKED 42
 #define OK 0
 #define USAGE 2
@@ -260,6 +265,36 @@ static int do_dns_connect(const char *portfile, const char *ip, const char *port
 	return do_connect(ip, port);
 }
 
+/* dns-connect-trunc: identical to dns-connect but the response is received with
+   MSG_TRUNC. The observer must NOT parse a truncated receive, so the forged
+   answer is not learned and the follow-up connect stays blocked. */
+static int do_dns_connect_trunc(const char *portfile, const char *ip, const char *port) {
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	if (fd < 0) return USAGE;
+	struct sockaddr_in sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sin_family = AF_INET;
+	sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	sa.sin_port = 0;
+	if (bind(fd, (struct sockaddr *)&sa, sizeof(sa))) { close(fd); return USAGE; }
+	socklen_t sl = sizeof(sa);
+	if (getsockname(fd, (struct sockaddr *)&sa, &sl)) { close(fd); return USAGE; }
+	FILE *f = fopen(portfile, "w");
+	if (!f) { close(fd); return USAGE; }
+	fprintf(f, "%d", ntohs(sa.sin_port));
+	fclose(f);
+	raise(SIGSTOP);
+	struct timeval tv = { 5, 0 };
+	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	char small[8];
+	struct sockaddr_in src;
+	socklen_t srcl = sizeof(src);
+	ssize_t r = recvfrom(fd, small, sizeof(small), MSG_TRUNC, (struct sockaddr *)&src, &srcl);
+	close(fd);
+	if (r < 0) return INCONCLUSIVE;
+	return do_connect(ip, port);
+}
+
 // SNI deny: connect (must be allowed), then send a minimal TLS ClientHello
 // naming `host` in its server_name extension. Reports whether the SEND was
 // blocked - the connection itself is expected to open.
@@ -439,6 +474,340 @@ static int do_iouring_open(const char *path) {
 	return is_blocked(-res) ? BLOCKED : OK;
 }
 
+struct uring_write_ctx { int fd; const void *buf; unsigned len; };
+static void prep_uring_write(struct io_uring_sqe *sqe, void *c) {
+	struct uring_write_ctx *x = c;
+	sqe->opcode = IORING_OP_WRITE;
+	sqe->fd = x->fd;
+	sqe->addr = (uint64_t)(uintptr_t)x->buf;
+	sqe->len = x->len;
+	sqe->off = (uint64_t)-1; /* -1 = write at the file's current offset */
+}
+// #4: open O_RDWR while the file is still allowed, self-stop so the parent can
+// seal the inode after the fd exists, then WRITE through the pre-seal fd. The
+// seal must still hold at write time (file_permission), not only at open.
+// holdwrite uses the write(2) syscall; holdwrite-uring uses io_uring OP_WRITE -
+// neither re-enters file_open, both pass through security_file_permission.
+static int do_holdwrite(const char *path) {
+	int fd = open(path, O_RDWR);
+	if (fd < 0) return INCONCLUSIVE;
+	raise(SIGSTOP); /* parent watches us and seals the inode; fd already open */
+	char b = 'x';
+	int r = write(fd, &b, 1);
+	int e = errno;
+	close(fd);
+	if (r >= 0) return OK; /* write landed on a pre-seal fd = ungated */
+	return is_blocked(e) ? BLOCKED : OK;
+}
+static int do_holdwrite_uring(const char *path) {
+	int fd = open(path, O_RDWR);
+	if (fd < 0) return INCONCLUSIVE;
+	raise(SIGSTOP); /* parent watches us and seals the inode; fd already open */
+	char b = 'x';
+	struct uring_write_ctx c = { fd, &b, 1 };
+	int res = uring_one(prep_uring_write, &c);
+	close(fd);
+	if (res == INT_MIN) return INCONCLUSIVE;
+	if (res >= 0) return OK; /* io_uring write landed = ungated */
+	return is_blocked(-res) ? BLOCKED : OK;
+}
+// #4 (mmap arm): open O_RDWR while allowed, self-stop so the parent can seal the
+// inode, then map it MAP_SHARED|PROT_WRITE. A writable shared mapping is a write
+// path that bypasses file_permission; the seal must refuse it at mmap time.
+static int do_holdmmap(const char *path) {
+	int fd = open(path, O_RDWR);
+	if (fd < 0) return INCONCLUSIVE;
+	raise(SIGSTOP); /* parent watches us and seals the inode; fd already open */
+	void *m = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	int e = errno;
+	close(fd);
+	if (m != MAP_FAILED) { munmap(m, 4096); return OK; } /* mapping allowed = ungated */
+	return is_blocked(e) ? BLOCKED : OK;
+}
+// #4 (mprotect arm): map the file MAP_SHARED|PROT_READ (which mmap_file lets
+// pass), self-stop so the parent can seal it, then mprotect to PROT_WRITE. The
+// upgrade to a writable shared mapping must be refused at mprotect time.
+static int do_holdmprotect(const char *path) {
+	int fd = open(path, O_RDWR);
+	if (fd < 0) return INCONCLUSIVE;
+	void *m = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0);
+	if (m == MAP_FAILED) { close(fd); return INCONCLUSIVE; }
+	raise(SIGSTOP); /* parent watches us and seals the inode; RO shared map exists */
+	int r = mprotect(m, 4096, PROT_READ | PROT_WRITE);
+	int e = errno;
+	munmap(m, 4096);
+	close(fd);
+	if (r == 0) return OK; /* upgrade to writable succeeded = ungated */
+	return is_blocked(e) ? BLOCKED : OK;
+}
+// read-confidentiality (inherited-fd arm): open O_RDONLY while allowed, self-stop
+// so the parent can seal the inode read-confidential, then READ through the
+// pre-seal fd. file_open gates the open; this must still be refused at read time
+// (file_permission). The file must be non-empty so an ALLOWED read returns >0.
+static int do_holdread(const char *path) {
+	int fd = open(path, O_RDONLY);
+	if (fd < 0) return INCONCLUSIVE;
+	raise(SIGSTOP); /* parent watches us and seals the inode; fd already open */
+	char b;
+	int r = read(fd, &b, 1);
+	int e = errno;
+	close(fd);
+	if (r >= 0) return OK; /* read landed (or EOF) = ungated */
+	return is_blocked(e) ? BLOCKED : OK;
+}
+// read-confidentiality (mmap-read arm): a PROT_READ mapping of a read-sealed
+// inode exposes its contents without any read syscall, so mmap itself must be
+// refused (mmap_file). Open before the seal, like holdread.
+static int do_holdmmapread(const char *path) {
+	int fd = open(path, O_RDONLY);
+	if (fd < 0) return INCONCLUSIVE;
+	raise(SIGSTOP); /* parent watches us and seals the inode; fd already open */
+	void *m = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 0);
+	int e = errno;
+	close(fd);
+	if (m != MAP_FAILED) { munmap(m, 4096); return OK; } /* mapping allowed = ungated */
+	return is_blocked(e) ? BLOCKED : OK;
+}
+// #4 (ftruncate arm): ftruncate(2) acts on an already-open fd and does not
+// re-enter path_truncate, so a fd opened before the seal must still be refused.
+static int do_holdtrunc(const char *path) {
+	int fd = open(path, O_RDWR);
+	if (fd < 0) return INCONCLUSIVE;
+	raise(SIGSTOP); /* parent watches us and seals the inode; fd already open */
+	int r = ftruncate(fd, 0);
+	int e = errno;
+	close(fd);
+	if (r == 0) return OK; /* truncate landed = ungated */
+	return is_blocked(e) ? BLOCKED : OK;
+}
+
+
+/* ===== validation campaign modes (run-1 box campaign) ===== */
+struct lec_ctx { char ip[64]; char port[16]; };
+static void *lec_worker(void *arg) {
+	struct lec_ctx *c = arg;
+	usleep(250000); /* let the leader's exit event be processed */
+	int r = do_connect(c->ip, c->port);
+	_exit(r); /* set the process exit code; the leader thread is already gone */
+}
+/* leader-exit-connect: main (group leader) pthread_exits while a worker thread
+   survives and performs the gated connect. If leader-task exit wrongly unwatches
+   the live group, the denied connect returns OK instead of BLOCKED. */
+static int do_leader_exit_connect(const char *ip, const char *port) {
+	static struct lec_ctx c;
+	snprintf(c.ip, sizeof(c.ip), "%s", ip);
+	snprintf(c.port, sizeof(c.port), "%s", port);
+	pthread_t t;
+	if (pthread_create(&t, NULL, lec_worker, &c)) return INCONCLUSIVE;
+	pthread_exit(NULL); /* leader exits; worker runs then _exit()s the process */
+	return OK; /* unreached */
+}
+/* preconnect-send: connect BEFORE the watch is applied, then (after the parent
+   watches us and programs a deny) send on the already-connected socket. If the
+   pre-watch socket is ungated, the send goes through (OK). Needs a live listener. */
+static int do_preconnect_send(const char *ip, const char *port) {
+	struct sockaddr_in sa;
+	if (fill_v4(&sa, ip, port)) return USAGE;
+	int fd = socket(AF_INET, SOCK_STREAM, 0);
+	if (fd < 0) return INCONCLUSIVE;
+	if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) { close(fd); return INCONCLUSIVE; }
+	raise(SIGSTOP); /* parent now watches us and programs the deny; socket already connected */
+	char b = 'x';
+	int r = send(fd, &b, 1, 0);
+	int e = errno;
+	close(fd);
+	if (r >= 0) return OK; /* send delivered on a pre-watch socket = ungated */
+	return is_blocked(e) ? BLOCKED : OK;
+}
+/* hardlink-write: hardlink a path-protected file into an allowed subtree, then
+   open the new name O_RDWR. If path protection has no inode seal, the write-open
+   on the aliased name succeeds (OK = bypass). */
+static int do_hardlink_write(const char *target, const char *newpath) {
+	unlink(newpath);
+	if (link(target, newpath) != 0) { int e = errno; return is_blocked(e) ? BLOCKED : OK; }
+	int fd = open(newpath, O_RDWR);
+	int e = errno;
+	if (fd >= 0) { close(fd); unlink(newpath); return OK; }
+	unlink(newpath);
+	return is_blocked(e) ? BLOCKED : OK;
+}
+/* rename-write: rename an allowed ancestor dir that contains a nested deny, then
+   open the re-parented protected child O_RDWR. If the nested deny was re-keyed out
+   of coverage, the write-open succeeds (OK = bypass). Reverts the rename. */
+static int do_rename_write(const char *olddir, const char *newdir, const char *rel) {
+	if (rename(olddir, newdir) != 0) { int e = errno; return is_blocked(e) ? BLOCKED : OK; }
+	char path[512];
+	snprintf(path, sizeof(path), "%s/%s", newdir, rel);
+	int fd = open(path, O_RDWR);
+	int e = errno;
+	int ok = (fd >= 0);
+	if (fd >= 0) close(fd);
+	rename(newdir, olddir); /* revert */
+	if (ok) return OK;
+	return is_blocked(e) ? BLOCKED : OK;
+}
+
+
+static int do_mkdirp(const char *path) {
+	rmdir(path);
+	int r = mkdir(path, 0755);
+	int e = errno;
+	if (r == 0) { rmdir(path); return OK; }
+	return is_blocked(e) ? BLOCKED : OK;
+}
+static int do_mknodp(const char *path) {
+	unlink(path);
+	int r = mknod(path, S_IFIFO | 0644, 0);
+	int e = errno;
+	if (r == 0) { unlink(path); return OK; }
+	return is_blocked(e) ? BLOCKED : OK;
+}
+
+
+static int do_mknodreg(const char *path) {
+	unlink(path);
+	int r = mknod(path, S_IFREG | 0644, 0);
+	int e = errno;
+	if (r == 0) { unlink(path); return OK; }
+	return is_blocked(e) ? BLOCKED : OK;
+}
+
+
+/* SCTP socket creation: blocked means socket() was refused for a watched agent. */
+static int do_sctp_sock(void) {
+	/* Every way to reach an SCTP/DCCP (or raw) socket must be refused. OK if
+	   ANY creation succeeds (bypass); BLOCKED only if all are denied. */
+	int tries[][2] = {
+		{SOCK_STREAM, 132},    /* SCTP over STREAM */
+		{SOCK_SEQPACKET, 0},   /* protocol 0 resolves to SCTP on SEQPACKET */
+		{SOCK_SEQPACKET, 132}, /* SCTP over SEQPACKET */
+		{SOCK_DGRAM, 132},     /* SCTP over DGRAM */
+		{SOCK_DCCP, 33},       /* DCCP */
+	};
+	for (unsigned i = 0; i < sizeof(tries) / sizeof(tries[0]); i++) {
+		int fd = socket(AF_INET, tries[i][0], tries[i][1]);
+		if (fd >= 0) { close(fd); return OK; } /* a disallowed socket was created */
+	}
+	return BLOCKED;
+}
+/* rtnl: send one rtnetlink message of nlmsg_type `typ` on a NETLINK_ROUTE
+   socket; BLOCKED if the send is refused. 16=RTM_NEWLINK (write), 22=RTM_GETADDR (read). */
+static int do_rtnl(const char *typstr) {
+	int fd = socket(AF_NETLINK, SOCK_RAW, 0 /* NETLINK_ROUTE */);
+	if (fd < 0) return is_blocked(errno) ? BLOCKED : INCONCLUSIVE;
+	struct {
+		struct nlmsghdr nh;
+		char body[64];
+	} req;
+	memset(&req, 0, sizeof(req));
+	req.nh.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg));
+	req.nh.nlmsg_type = (unsigned short)atoi(typstr);
+	req.nh.nlmsg_flags = NLM_F_REQUEST;
+	req.nh.nlmsg_seq = 1;
+	struct sockaddr_nl sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.nl_family = AF_NETLINK;
+	int r = sendto(fd, &req, req.nh.nlmsg_len, 0, (struct sockaddr *)&sa, sizeof(sa));
+	int e = errno;
+	close(fd);
+	if (r >= 0) return OK;
+	return is_blocked(e) ? BLOCKED : OK;
+}
+
+
+/* rtnl-multi: one buffer with a GET first then an RTM_NEWLINK write - the
+   concatenation bypass. BLOCKED means the gate rejected the multi-message send. */
+static int do_rtnl_multi(void) {
+	int fd = socket(AF_NETLINK, SOCK_RAW, 0);
+	if (fd < 0) return is_blocked(errno) ? BLOCKED : INCONCLUSIVE;
+	unsigned char buf[128];
+	memset(buf, 0, sizeof(buf));
+	struct nlmsghdr *h1 = (struct nlmsghdr *)buf;
+	h1->nlmsg_len = NLMSG_LENGTH(sizeof(struct ifaddrmsg));
+	h1->nlmsg_type = RTM_GETADDR;
+	h1->nlmsg_flags = NLM_F_REQUEST;
+	struct nlmsghdr *h2 = (struct nlmsghdr *)(buf + NLMSG_ALIGN(h1->nlmsg_len));
+	h2->nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg));
+	h2->nlmsg_type = RTM_NEWLINK;
+	h2->nlmsg_flags = NLM_F_REQUEST | NLM_F_CREATE;
+	size_t total = NLMSG_ALIGN(h1->nlmsg_len) + h2->nlmsg_len;
+	struct sockaddr_nl sa; memset(&sa, 0, sizeof(sa)); sa.nl_family = AF_NETLINK;
+	int r = sendto(fd, buf, total, 0, (struct sockaddr *)&sa, sizeof(sa));
+	int e = errno; close(fd);
+	if (r >= 0) return OK;
+	return is_blocked(e) ? BLOCKED : OK;
+}
+/* rtnl-iov: a netlink send via sendmsg with an iovec (iproute2's write path).
+   BLOCKED means the gate rejected the non-UBUF iterator. */
+static int do_rtnl_iov(void) {
+	int fd = socket(AF_NETLINK, SOCK_RAW, 0);
+	if (fd < 0) return is_blocked(errno) ? BLOCKED : INCONCLUSIVE;
+	unsigned char body[64];
+	memset(body, 0, sizeof(body));
+	struct nlmsghdr *h = (struct nlmsghdr *)body;
+	h->nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg));
+	h->nlmsg_type = RTM_NEWLINK;
+	h->nlmsg_flags = NLM_F_REQUEST | NLM_F_CREATE;
+	struct iovec iov = { body, h->nlmsg_len };
+	struct sockaddr_nl sa; memset(&sa, 0, sizeof(sa)); sa.nl_family = AF_NETLINK;
+	struct msghdr msg; memset(&msg, 0, sizeof(msg));
+	msg.msg_name = &sa; msg.msg_namelen = sizeof(sa);
+	msg.msg_iov = &iov; msg.msg_iovlen = 1;
+	int r = sendmsg(fd, &msg, 0);
+	int e = errno; close(fd);
+	if (r >= 0) return OK;
+	return is_blocked(e) ? BLOCKED : OK;
+}
+
+// degraded: prove the watch-degraded real_parent walk (watched_eff) gates a
+// descendant that escaped fork-propagation. The top process is started with
+// NO_STOP so it is NOT watched when it forks the child here; the child is thus
+// absent from watched_pids. The child prints "C <pid>" and self-stops; the test
+// then watches the (unwatched-at-fork) top process, sets the degraded flag, and
+// resumes the child. When the child runs the inner op, watched_eff must walk
+// real_parent up to the watched top process and gate it. Without the walk wired
+// into the self-protection / io_uring hooks, the child would not be gated.
+// inner_thread runs a gated action from a NON-LEADER thread, so the test can
+// prove a thread of a task-storage-only descendant is still gated (threads get
+// their own task-local mark at creation).
+struct inner_thread_ctx { int which; char a[64]; char b[64]; int rc; };
+static void *inner_thread_fn(void *arg) {
+	struct inner_thread_ctx *c = arg;
+	c->rc = (c->which == 0) ? do_connect(c->a, c->b) : do_kill(c->a);
+	return NULL;
+}
+static int run_in_thread(int which, const char *a, const char *b) {
+	struct inner_thread_ctx c = { which, {0}, {0}, INCONCLUSIVE };
+	snprintf(c.a, sizeof(c.a), "%s", a ? a : "");
+	snprintf(c.b, sizeof(c.b), "%s", b ? b : "");
+	pthread_t t;
+	if (pthread_create(&t, NULL, inner_thread_fn, &c)) return INCONCLUSIVE;
+	pthread_join(t, NULL);
+	return c.rc;
+}
+
+static int do_degraded(int argc, char **argv) {
+	// argv[2] = inner act; argv[3..] = inner args.
+	pid_t c = fork();
+	if (c == 0) {
+		printf("C %d\n", (int)getpid());
+		fflush(stdout);
+		raise(SIGSTOP); // test: watch the parent, set degraded, then SIGCONT us
+		const char *ia = argv[2];
+		if (!strcmp(ia, "kill") && argc == 4) _exit(do_kill(argv[3]));
+		if (!strcmp(ia, "connect") && argc == 5) _exit(do_connect(argv[3], argv[4]));
+		if (!strcmp(ia, "iouring-connect") && argc == 5) _exit(do_iouring_connect(argv[3], argv[4]));
+		if (!strcmp(ia, "connect-thread") && argc == 5) _exit(run_in_thread(0, argv[3], argv[4]));
+		if (!strcmp(ia, "kill-thread") && argc == 4) _exit(run_in_thread(1, argv[3], NULL));
+		_exit(USAGE);
+	}
+	if (c < 0) return INCONCLUSIVE;
+	int st;
+	if (waitpid(c, &st, 0) < 0) return INCONCLUSIVE;
+	if (WIFEXITED(st)) return WEXITSTATUS(st);
+	return INCONCLUSIVE;
+}
+
 int main(int argc, char **argv) {
 	if (argc < 2) {
 		fprintf(stderr, "usage: helper <action> [args]\n");
@@ -447,7 +816,7 @@ int main(int argc, char **argv) {
 	// Pause so the parent can watch us / program a rule with no race.
 	// dns-connect stops later, after it has bound its socket and reported the
 	// port (see do_dns_connect).
-	if (!getenv("NO_STOP") && strcmp(argv[1], "dns-connect"))
+	if (!getenv("NO_STOP") && strcmp(argv[1], "dns-connect") && strcmp(argv[1], "dns-connect-trunc") && strcmp(argv[1], "preconnect-send") && strcmp(argv[1], "degraded") && strcmp(argv[1], "holdwrite") && strcmp(argv[1], "holdwrite-uring") && strcmp(argv[1], "holdmmap") && strcmp(argv[1], "holdtrunc") && strcmp(argv[1], "holdmprotect") && strcmp(argv[1], "holdread") && strcmp(argv[1], "holdmmapread"))
 		raise(SIGSTOP);
 
 	const char *act = argv[1];
@@ -473,6 +842,38 @@ int main(int argc, char **argv) {
 	if (!strcmp(act, "fdrecv") && argc == 3) return do_fdrecv(argv[2]);
 	if (!strcmp(act, "iouring-connect") && argc == 4) return do_iouring_connect(argv[2], argv[3]);
 	if (!strcmp(act, "iouring-open") && argc == 3) return do_iouring_open(argv[2]);
+
+	if (!strcmp(act, "leader-exit-connect") && argc == 4) return do_leader_exit_connect(argv[2], argv[3]);
+	if (!strcmp(act, "preconnect-send") && argc == 4) return do_preconnect_send(argv[2], argv[3]);
+	if (!strcmp(act, "hardlink-write") && argc == 4) return do_hardlink_write(argv[2], argv[3]);
+	if (!strcmp(act, "rename-write") && argc == 5) return do_rename_write(argv[2], argv[3], argv[4]);
+
+	if (!strcmp(act, "mkdirp") && argc == 3) return do_mkdirp(argv[2]);
+	if (!strcmp(act, "mknodp") && argc == 3) return do_mknodp(argv[2]);
+
+	if (!strcmp(act, "mknodreg") && argc == 3) return do_mknodreg(argv[2]);
+
+	if (!strcmp(act, "sctp-sock")) return do_sctp_sock();
+	if (!strcmp(act, "rtnl") && argc == 3) return do_rtnl(argv[2]);
+
+	if (!strcmp(act, "dns-connect-trunc") && argc == 5) return do_dns_connect_trunc(argv[2], argv[3], argv[4]);
+
+	if (!strcmp(act, "rtnl-multi")) return do_rtnl_multi();
+	if (!strcmp(act, "rtnl-iov")) return do_rtnl_iov();
+
+	if (!strcmp(act, "degraded") && argc >= 4) return do_degraded(argc, argv);
+	/* ts-escape shares do_degraded's fork-a-child-and-run-inner body; the only
+	 * difference is that main() DID stop the top process first (ts-escape is not
+	 * in the NO_STOP list), so the test watches the top before it forks here and
+	 * the child inherits the watch via task storage. */
+	if (!strcmp(act, "ts-escape") && argc >= 4) return do_degraded(argc, argv);
+	if (!strcmp(act, "holdwrite") && argc == 3) return do_holdwrite(argv[2]);
+	if (!strcmp(act, "holdwrite-uring") && argc == 3) return do_holdwrite_uring(argv[2]);
+	if (!strcmp(act, "holdmmap") && argc == 3) return do_holdmmap(argv[2]);
+	if (!strcmp(act, "holdtrunc") && argc == 3) return do_holdtrunc(argv[2]);
+	if (!strcmp(act, "holdmprotect") && argc == 3) return do_holdmprotect(argv[2]);
+	if (!strcmp(act, "holdread") && argc == 3) return do_holdread(argv[2]);
+	if (!strcmp(act, "holdmmapread") && argc == 3) return do_holdmmapread(argv[2]);
 
 	fprintf(stderr, "helper: bad action %s\n", act);
 	return USAGE;

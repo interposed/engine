@@ -204,3 +204,97 @@ func TestCompileQuarantineEgress(t *testing.T) {
 		t.Errorf("a path-scoped quarantine must stay out of the kernel maps: %+v", me.EgressRules)
 	}
 }
+
+// TestCompileSealsConcreteFileDenyInode pins that a concrete file deny rule also
+// seals the inode (ID_WRITE_DENIED / WriteDenied), so its protection follows the
+// inode through a hardlink or an ancestor rename; a subtree rule stays path-keyed.
+func TestCompileSealsConcreteFileDenyInode(t *testing.T) {
+	dir := t.TempDir()
+	f := dir + "/secret"
+	if err := os.WriteFile(f, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p := &policy.Policy{File: []policy.FileRule{
+		{Action: policy.Deny, Path: f},            // concrete file -> sealed
+		{Action: policy.Deny, Path: dir + "/sub/"}, // subtree -> path only
+	}}
+	p.Normalize()
+	me, err := Compile(p, StatResolver)
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	id, _ := StatResolver(f)
+	if me.Verdicts[id]&WriteDenied == 0 {
+		t.Errorf("concrete file deny did not seal the inode: verdict=%d", me.Verdicts[id])
+	}
+	// the subtree rule resolves to a dir; it must not seal a stray inode with WriteDenied
+	for vid, bits := range me.Verdicts {
+		if vid != id && bits&WriteDenied != 0 {
+			t.Errorf("unexpected WriteDenied seal on %+v", vid)
+		}
+	}
+}
+
+// TestCompileReportsPathScopedEgress pins that a path-scoped deny/quarantine is
+// reported in UnenforcedEgress (so the runtime can warn) rather than silently
+// dropped, and does not enter the kernel egress set.
+func TestCompileReportsPathScopedEgress(t *testing.T) {
+	p := &policy.Policy{Egress: []policy.EgressRule{
+		{Action: policy.Deny, Host: "example.com", Path: "/admin"},
+		{Action: policy.Allow, Host: "api.example.com"},
+	}}
+	p.Normalize()
+	if err := p.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	me, err := Compile(p, func(string) (enforcer.FileID, error) { return enforcer.FileID{}, nil })
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	if len(me.UnenforcedEgress) != 1 || me.UnenforcedEgress[0].Path != "/admin" {
+		t.Errorf("path-scoped deny not reported: %+v", me.UnenforcedEgress)
+	}
+	for _, r := range me.EgressRules {
+		if r.Path != "" {
+			t.Errorf("path-scoped rule leaked into the kernel set: %+v", r)
+		}
+	}
+}
+
+// A file rule marked confidential seals ReadDenied on its inode, independent of
+// its Action: an allow+confidential file is read-denied but not write-denied, a
+// plain deny file is write-denied but not read-denied.
+func TestCompileConfidentialSealsReadDenied(t *testing.T) {
+	dir := t.TempDir()
+	secret := filepath.Join(dir, "secret")
+	if err := os.WriteFile(secret, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeonly := filepath.Join(dir, "wo")
+	if err := os.WriteFile(writeonly, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := &policy.Policy{File: []policy.FileRule{
+		{Action: policy.Allow, Path: secret, Confidential: true},
+		{Action: policy.Deny, Path: writeonly},
+	}}
+	p.Normalize()
+	me, err := Compile(p, StatResolver)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid := statFileID(t, secret)
+	if me.Verdicts[sid]&ReadDenied == 0 {
+		t.Errorf("confidential file not sealed ReadDenied; got %#x", me.Verdicts[sid])
+	}
+	if me.Verdicts[sid]&WriteDenied != 0 {
+		t.Errorf("confidential allow file wrongly WriteDenied; got %#x", me.Verdicts[sid])
+	}
+	wid := statFileID(t, writeonly)
+	if me.Verdicts[wid]&WriteDenied == 0 {
+		t.Errorf("deny file not WriteDenied; got %#x", me.Verdicts[wid])
+	}
+	if me.Verdicts[wid]&ReadDenied != 0 {
+		t.Errorf("non-confidential deny file wrongly ReadDenied; got %#x", me.Verdicts[wid])
+	}
+}

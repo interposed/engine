@@ -54,8 +54,24 @@ int BPF_PROG(core_bprm_check, struct linux_binprm *bprm, int ret)
 	}
 
 	__u32 tgid = bpf_get_current_pid_tgid() >> 32;
-	if (!watched(tgid))
-		return 0; /* unwatched tree: only deny applies */
+	if (!watched(tgid)) {
+		/* Fork propagation (guard.bpf.c) may have failed to record this child
+		 * when watched_pids is full, leaving a watched tree's descendant
+		 * untracked. watched_eff walks real_parent (when the set is degraded)
+		 * to find a watched ancestor; if one exists this is such an escape:
+		 * re-record the child, and if that insert also fails (the map is truly
+		 * exhausted) deny the exec fail-closed rather than let an untrackable
+		 * child of a watched process run. A child of an unwatched parent is a
+		 * normal process and is allowed. */
+		__u8 av = watched_eff(tgid);
+		if (!av)
+			return 0; /* genuinely unwatched tree: only deny applies */
+		if (bpf_map_update_elem(&watched_pids, &tgid, &av, BPF_ANY)) {
+			emit(tgid, EV_EXEC, id, 0, "(watch-full)", 12);
+			return -EPERM; /* cannot track a watched tree's child: fail closed */
+		}
+		/* now tracked; fall through to the normal watched checks */
+	}
 
 	/* A1: an unlinked / memfd binary has no stable identity. Deny it for a
 	 * watched process regardless of posture - there is nothing to allow. */

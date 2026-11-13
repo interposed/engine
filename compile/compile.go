@@ -23,9 +23,11 @@ import (
 
 // Verdict bits mirror enum id_verdict in bpf/common.bpf.h.
 const (
-	AllowExec uint32 = 1 << 0
-	AllowOpen uint32 = 1 << 1
-	Denied    uint32 = 1 << 2
+	AllowExec   uint32 = 1 << 0
+	AllowOpen   uint32 = 1 << 1
+	Denied      uint32 = 1 << 2
+	WriteDenied uint32 = 1 << 3
+	ReadDenied  uint32 = 1 << 4
 )
 
 // MapEntries is the compiled, loadable form of a policy.
@@ -47,6 +49,10 @@ type MapEntries struct {
 	DefaultFileWrite uint8
 	// Observe is true when posture is OBSERVE.
 	Observe bool
+	// UnenforcedEgress lists path-scoped deny/quarantine rules that only a
+	// URL-decision surface (policy.DecideURL) can enforce, never the kernel.
+	// A runtime with no such surface wired should warn that they are inert.
+	UnenforcedEgress []policy.EgressRule
 	// Unresolved lists exec rule paths that could not be stat'd (missing file).
 	// They are reported, not silently dropped, so a typo in a profile is loud.
 	Unresolved []string
@@ -104,6 +110,33 @@ func Compile(p *policy.Policy, resolve Resolver) (*MapEntries, error) {
 	// compiles as protected (deny in kernel, held fail-closed - the emitted
 	// event is what an approval plane acts on).
 	me.FileRules = append(me.FileRules, p.File...)
+	// A concrete protected FILE is also sealed by inode (ID_WRITE_DENIED), so
+	// its write-protection follows the inode and cannot be shed by a hardlink
+	// into an allowed subtree or by renaming an allowed ancestor. Only a rule
+	// whose path is an existing regular file is sealed; a directory/subtree
+	// rule stays path-keyed (sealing a directory inode would over-protect it).
+	for _, r := range p.File {
+		// Write-protection applies to deny/quarantine; read-confidentiality
+		// applies whenever the rule is marked confidential, independent of its
+		// Action (a file may be readable-denied without being write-denied).
+		if r.Action == policy.Allow && !r.Confidential {
+			continue
+		}
+		fi, err := os.Lstat(r.Path)
+		if err != nil || !fi.Mode().IsRegular() {
+			continue // not a concrete regular file (dir, subtree, symlink, absent)
+		}
+		id, err := resolve(r.Path)
+		if err != nil || id.Zero() {
+			continue
+		}
+		if r.Action != policy.Allow {
+			me.Verdicts[id] |= WriteDenied
+		}
+		if r.Confidential {
+			me.Verdicts[id] |= ReadDenied
+		}
+	}
 
 	for _, r := range p.Exec {
 		var id enforcer.FileID
@@ -147,11 +180,17 @@ func Compile(p *policy.Policy, resolve Resolver) (*MapEntries, error) {
 		}
 	}
 	for _, r := range p.Egress {
-		if r.Action == policy.Deny {
+		// A path-scoped deny or quarantine is enforced only by policy.DecideURL,
+		// which a broker/approval surface consults - the kernel never sees it.
+		// Report it instead of silently dropping it, so a runtime with no URL
+		// gate wired can warn the operator that the rule is inert (the host
+		// stays open), mirroring how an unresolved exec rule is reported.
+		if (r.Action == policy.Deny || r.Action == policy.Quarantine) && r.Path != "" {
+			me.UnenforcedEgress = append(me.UnenforcedEgress, r)
 			continue
 		}
-		if r.Action == policy.Quarantine && r.Path != "" {
-			continue // DecideURL-only, like a path-scoped deny
+		if r.Action == policy.Deny {
+			continue
 		}
 		me.EgressRules = append(me.EgressRules, r)
 	}

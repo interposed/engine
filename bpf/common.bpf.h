@@ -17,6 +17,7 @@
 #include <bpf/bpf_tracing.h>
 
 #define EPERM 1
+#define EACCES 13 /* integrity-floor denial sentinel: kept hard in observe */
 
 /* fs.h FMODE_* flags are #defines (not in BTF/vmlinux.h); define what we use. */
 #define FMODE_WRITE 0x2
@@ -43,6 +44,22 @@ enum id_verdict {
 	ID_ALLOW_EXEC = 1 << 0, /* may be exec'd */
 	ID_ALLOW_OPEN = 1 << 1, /* may be opened */
 	ID_DENIED = 1 << 2, /* never exec, never open, never be a rename/link target */
+	/* ID_WRITE_DENIED: write-protection that follows the inode, not the path.
+	 * A watched write-open of this inode is refused through ANY name, so a
+	 * path-protected file cannot be written through a hardlink into an allowed
+	 * subtree, nor by renaming an allowed ancestor out from over it. Unlike
+	 * ID_DENIED it leaves reads and unwatched processes alone and is openable
+	 * by a scoped preauth grant, exactly like a path-deny. */
+	ID_WRITE_DENIED = 1 << 3,
+	/* ID_READ_DENIED: read-confidentiality that follows the inode. A watched
+	 * process may not OPEN this inode at all (read or write), may not receive an
+	 * fd to it, map it, or read through an already-open fd. Unlike ID_DENIED it
+	 * is scoped to WATCHED processes and is posture-gated (observe records, does
+	 * not block), so the daemon and the operator keep their own access to the
+	 * secret; the confidentiality boundary is on the governed agent. This is the
+	 * opt-in that turns coercive-lite's write+egress default into read
+	 * protection for a named secret. */
+	ID_READ_DENIED = 1 << 4,
 };
 
 /* verdict_by_id / deny_by_id: identity-keyed decision maps. Per-kind verdict
@@ -59,10 +76,95 @@ struct {
  * (guard.bpf.c, C3) and only a *leader* exit removes it (C2). */
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
-	__uint(max_entries, 65536);
+	/* Large enough that a watched tree cannot realistically exhaust it by
+	 * forking before hitting RLIMIT_NPROC; if it ever does, exec.bpf.c fails
+	 * closed (a watched tree's untrackable child is denied exec) rather than
+	 * letting the child run unwatched. */
+	__uint(max_entries, 262144);
 	__type(key, __u32);   /* tgid */
 	__type(value, __u8);  /* 1 watched, 2 egress-only, 3 lite */
 } watched_pids SEC(".maps");
+
+/* watch_degraded[0]: set to 1 by core_fork when a watched parent's child could
+ * not be recorded in watched_pids (the fast-path map is full). While set, the
+ * enforcement hooks fall back to a bounded real_parent walk. This is a legacy
+ * secondary fallback; the authoritative overflow-proof mechanism is the
+ * watched_task task-local storage below. Normally 0, so the fallback costs one
+ * array lookup. */
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, __u8);
+} watch_degraded SEC(".maps");
+
+/* watched_task: the authoritative watch mark, kept in TASK-LOCAL storage. On
+ * fork, core_fork copies the parent's effective mark onto the child's task
+ * storage (guard.bpf.c). Unlike watched_pids this has no fixed ceiling to
+ * overflow, and unlike the real_parent walk it is attached to the task itself,
+ * so it survives reparenting: a watched tree's descendant that double-forks and
+ * orphans to init, or nests deeper than the walk's bound, stays watched. This
+ * is what makes watch-set exhaustion genuinely not a fail-open. The value
+ * mirrors watched_pids (1 watched, 2 egress-only, 3 lite). */
+struct {
+	__uint(type, BPF_MAP_TYPE_TASK_STORAGE);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, int);
+	__type(value, __u8);
+} watched_task SEC(".maps");
+
+/* watched_eff: the effective watched value for the CURRENT task. Checks, in
+ * order: the watched_pids fast-path map (explicitly-watched roots, exec
+ * re-records), the task-local watched_task mark (inherited at fork, overflow-
+ * proof, reparent-proof), and finally - only while degraded - the legacy
+ * bounded real_parent walk. The task-storage check is what closes the
+ * exhaustion escape; the walk is kept as a secondary net for a retroactively
+ * watched tree whose descendants predate the mark. */
+static __always_inline __u8 watched_eff(__u32 tgid)
+{
+	__u8 *w = bpf_map_lookup_elem(&watched_pids, &tgid);
+	if (w)
+		return *w;
+	struct task_struct *cur = (struct task_struct *)bpf_get_current_task_btf();
+	if (cur) {
+		__u8 *ts = bpf_task_storage_get(&watched_task, cur, 0, 0);
+		if (ts)
+			return *ts;
+	}
+	__u32 z = 0;
+	__u8 *dg = bpf_map_lookup_elem(&watch_degraded, &z);
+	if (!dg || !*dg)
+		return 0; /* not degraded: a genuine unwatched process */
+	struct task_struct *t = cur;
+	if (!t)
+		return 0;
+#pragma unroll
+	for (int i = 0; i < 16; i++) {
+		t = BPF_CORE_READ(t, real_parent);
+		if (!t)
+			break;
+		__u32 ptg = BPF_CORE_READ(t, tgid);
+		__u8 *pw = bpf_map_lookup_elem(&watched_pids, &ptg);
+		if (pw)
+			return *pw;
+		if (ptg <= 1)
+			break; /* reached init */
+	}
+	return 0;
+}
+
+enum event_kind {
+	EV_EXEC = 1,
+	EV_FILE_OPEN,
+	EV_FILE_WRITE,
+	EV_FILE_DELETE,
+	EV_CONNECT,
+	EV_SIGNAL,
+	EV_PTRACE,
+	EV_SOCKET_CREATE,
+	EV_BPF,
+	EV_FDPASS, /* SCM_RIGHTS fd received (file_receive) */
+};
 
 /* preauth: the scoped, expiring approval table - how a consent decision made
  * in userspace (a human gate, an identity plane) reaches the kernel hooks
@@ -104,6 +206,50 @@ static __always_inline int preauth_ok(__u32 tgid, __u16 kind, __u16 port,
 	return dl && *dl > bpf_ktime_get_ns();
 }
 
+/* preauth_drop_tgid: bpf_for_each_map_elem callback that deletes every preauth
+ * grant belonging to the tgid in ctx. Used on process exit so a recycled tgid
+ * cannot inherit a dead process's still-unexpired grant. */
+static __attribute__((unused)) long preauth_drop_tgid(struct bpf_map *map,
+						      const void *key, void *value, void *ctx)
+{
+	const struct preauth_key *k = key;
+	if (k->tgid == *(__u32 *)ctx)
+		bpf_map_delete_elem(&preauth, (void *)key);
+	return 0;
+}
+
+/* preauth_drop_inode: delete every file/exec grant whose target inode is the
+ * (dev,ino) in ctx, across all tgids. Called when an inode is freed (unlink,
+ * rename-over), so a grant resolved to that inode cannot outlive it and match a
+ * DIFFERENT file that later reuses the inode number - the "swap at the same
+ * path" the PreAuthorize contract warns is otherwise uncovered. Keyed on the
+ * inode, not the path, so an unwatched accomplice freeing the file still
+ * invalidates a watched process's grant. EV_CONNECT grants carry a v6 address
+ * in tgt (not an inode) and are skipped. */
+struct inode_drop_ctx {
+	__u64 dev;
+	__u64 ino;
+};
+static __attribute__((unused)) long preauth_drop_inode_cb(struct bpf_map *map,
+							  const void *key, void *value, void *ctx)
+{
+	const struct preauth_key *k = key;
+	const struct inode_drop_ctx *c = ctx;
+	if (k->kind == EV_CONNECT)
+		return 0; /* target is an address, not an inode */
+	__u64 dev, ino;
+	__builtin_memcpy(&dev, k->tgt, 8);
+	__builtin_memcpy(&ino, k->tgt + 8, 8);
+	if (dev == c->dev && ino == c->ino)
+		bpf_map_delete_elem(&preauth, (void *)key);
+	return 0;
+}
+static __always_inline void preauth_drop_inode(__u64 dev, __u64 ino)
+{
+	struct inode_drop_ctx c = {dev, ino};
+	bpf_for_each_map_elem(&preauth, preauth_drop_inode_cb, &c, 0);
+}
+
 /* enforcement_mode[0]: 1 = OBSERVE (policy denies recorded + allowed), else
  * ENFORCE. Integrity denials ignore this. */
 struct {
@@ -118,19 +264,6 @@ struct {
 	__uint(type, BPF_MAP_TYPE_RINGBUF);
 	__uint(max_entries, 256 * 1024);
 } events SEC(".maps");
-
-enum event_kind {
-	EV_EXEC = 1,
-	EV_FILE_OPEN,
-	EV_FILE_WRITE,
-	EV_FILE_DELETE,
-	EV_CONNECT,
-	EV_SIGNAL,
-	EV_PTRACE,
-	EV_SOCKET_CREATE,
-	EV_BPF,
-	EV_FDPASS, /* SCM_RIGHTS fd received (file_receive) */
-};
 
 struct event {
 	__u32 pid;

@@ -33,11 +33,6 @@ struct {
 	__type(value, __u8);
 } root_proof SEC(".maps");
 
-static __always_inline __u8 watched(__u32 tgid)
-{
-	__u8 *w = bpf_map_lookup_elem(&watched_pids, &tgid);
-	return w ? *w : 0;
-}
 static __always_inline __u8 protected(__u32 tgid)
 {
 	__u8 *p = bpf_map_lookup_elem(&protected_pids, &tgid);
@@ -57,15 +52,49 @@ static __always_inline __u8 root_proof_on(void)
 SEC("tp_btf/sched_process_fork")
 int BPF_PROG(core_fork, struct task_struct *parent, struct task_struct *child)
 {
+	/* The parent's effective mark: the fast-path map first, then its own
+	 * task-local mark (so propagation continues from a descendant that was
+	 * only ever recorded in task storage, e.g. after an overflow). */
 	__u32 pt = BPF_CORE_READ(parent, tgid);
+	__u8 val = 0;
 	__u8 *w = bpf_map_lookup_elem(&watched_pids, &pt);
-	if (!w)
+	if (w) {
+		val = *w;
+	} else {
+		__u8 *pts = bpf_task_storage_get(&watched_task, parent, 0, 0);
+		if (pts)
+			val = *pts;
+	}
+	if (!val)
 		return 0;
 	__u32 ct = BPF_CORE_READ(child, tgid);
-	if (ct == pt)
-		return 0; /* same thread group: already present */
-	__u8 val = *w;
-	bpf_map_update_elem(&watched_pids, &ct, &val, BPF_ANY);
+
+	/* Authoritative: mark the child's task-local storage. This runs for a new
+	 * THREAD too (ct == pt), not only a new process: task storage is per-task,
+	 * and watched_pids is tgid-keyed and may have overflowed, so a thread
+	 * without its own mark would read as unwatched once the map is full. The
+	 * mark has no fixed ceiling and is attached to the task, so it survives
+	 * watched_pids overflow AND later reparenting (orphaning to init). */
+	__u8 *cts = bpf_task_storage_get(&watched_task, child, &val,
+					 BPF_LOCAL_STORAGE_GET_F_CREATE);
+
+	/* A new process (not a thread) also wants a fast-path watched_pids entry.
+	 * If the map is full the task-storage mark above still covers the child,
+	 * so this is no longer a fail-open; flip the degraded flag only to keep the
+	 * legacy walk and the operator signal alive. If even the task-storage mark
+	 * failed to allocate (kernel memory exhaustion, in which the child could
+	 * not have been cheaply created either), record a hard overflow so the
+	 * degraded walk still applies. */
+	__u8 new_process = (ct != pt);
+	if ((new_process && bpf_map_update_elem(&watched_pids, &ct, &val, BPF_ANY)) || !cts) {
+		__u32 z = 0;
+		__u8 one = 1;
+		bpf_map_update_elem(&watch_degraded, &z, &one, BPF_ANY);
+		if (!cts) {
+			struct file_id fz = {};
+			emit(ct, EV_EXEC, fz, 0, "(watch-full)", 12);
+		}
+	}
 	return 0;
 }
 
@@ -75,11 +104,23 @@ int BPF_PROG(core_fork, struct task_struct *parent, struct task_struct *child)
 SEC("tp_btf/sched_process_exit")
 int BPF_PROG(core_exit, struct task_struct *task)
 {
-	__u32 pid = BPF_CORE_READ(task, pid);
+	/* Remove the watch only on real thread-GROUP death, not on leader-task
+	 * exit. This tracepoint fires per task, after do_exit has decremented
+	 * signal->live, so the last thread of the group sees live == 0. Keying on
+	 * pid == tgid was wrong: a leader can pthread_exit while workers live, and
+	 * an execve from a non-leader thread reaps the old leader (a pid == tgid
+	 * exit) while the group lives on - both would have unwatched a running
+	 * process. live reaching 0 is the only safe signal, and it holds whichever
+	 * thread happens to be last. */
 	__u32 tgid = BPF_CORE_READ(task, tgid);
-	if (pid != tgid)
-		return 0; /* a thread, not the leader: keep the process watched */
+	int live = BPF_CORE_READ(task, signal, live.counter);
+	if (live > 0)
+		return 0; /* other threads of this group are still running */
 	bpf_map_delete_elem(&watched_pids, &tgid);
+	/* Drop this process's scoped approvals (preauth) on exit, so a later
+	 * process that receives the recycled tgid cannot inherit a still-unexpired
+	 * grant. The table is small (4096) and group death is infrequent. */
+	bpf_for_each_map_elem(&preauth, preauth_drop_tgid, &tgid, 0);
 	return 0;
 }
 
@@ -99,7 +140,7 @@ int BPF_PROG(core_task_kill, struct task_struct *p, void *info, int sig, void *c
 	__u32 self = bpf_get_current_pid_tgid() >> 32;
 	if (self == target)
 		return 0; /* self-signal allowed */
-	if (watched(self))
+	if (watched_eff(self))
 		return -EPERM; /* the agent tree may never kill the daemon */
 	if (root_proof_on())
 		return -EPERM; /* operator/root gated unless unlocked (window check in full build) */
@@ -114,7 +155,7 @@ int BPF_PROG(core_ptrace, struct task_struct *child, unsigned int mode, int ret)
 	if (ret != 0)
 		return lsm_ret(ret);
 	__u32 self = bpf_get_current_pid_tgid() >> 32;
-	if (!watched(self))
+	if (!watched_eff(self))
 		return 0;
 	__u32 target = BPF_CORE_READ(child, tgid);
 	if (target == self)
@@ -136,7 +177,7 @@ int BPF_PROG(core_bpf, int cmd, union bpf_attr *attr, unsigned int size, int ret
 	__u32 self = bpf_get_current_pid_tgid() >> 32;
 	if (protected(self))
 		return 0; /* the daemon must call bpf() freely */
-	if (watched(self))
+	if (watched_eff(self))
 		return -EPERM; /* no legitimate agent use of bpf() */
 	if (root_proof_on()) {
 		switch (cmd) {

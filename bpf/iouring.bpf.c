@@ -24,19 +24,13 @@
 
 char LICENSE[] SEC("license") = "GPL";
 
-static __always_inline __u8 watched(__u32 tgid)
-{
-	__u8 *w = bpf_map_lookup_elem(&watched_pids, &tgid);
-	return w ? *w : 0;
-}
-
 SEC("lsm/uring_override_creds")
 int BPF_PROG(core_uring_override_creds, const struct cred *new, int ret)
 {
 	if (ret != 0)
 		return lsm_ret(ret);
 	__u32 tgid = bpf_get_current_pid_tgid() >> 32;
-	if (watched(tgid)) {
+	if (watched_eff(tgid)) {
 		struct file_id z = {};
 		emit(tgid, EV_BPF, z, observe_on(), "(uring_override_creds)", 22);
 		return observe_on() ? 0 : -EPERM;
@@ -50,7 +44,7 @@ int BPF_PROG(core_uring_sqpoll, int ret)
 	if (ret != 0)
 		return lsm_ret(ret);
 	__u32 tgid = bpf_get_current_pid_tgid() >> 32;
-	if (watched(tgid)) {
+	if (watched_eff(tgid)) {
 		struct file_id z = {};
 		emit(tgid, EV_BPF, z, observe_on(), "(uring_sqpoll)", 14);
 		return observe_on() ? 0 : -EPERM;
@@ -64,7 +58,7 @@ int BPF_PROG(core_uring_cmd, struct io_uring_cmd *ioucmd, int ret)
 	if (ret != 0)
 		return lsm_ret(ret);
 	__u32 tgid = bpf_get_current_pid_tgid() >> 32;
-	if (watched(tgid)) {
+	if (watched_eff(tgid)) {
 		struct file_id z = {};
 		emit(tgid, EV_BPF, z, observe_on(), "(uring_cmd passthrough)", 23);
 		return observe_on() ? 0 : -EPERM;

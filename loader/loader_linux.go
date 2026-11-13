@@ -41,9 +41,11 @@ import (
 
 // Verdict bits mirror enum id_verdict in bpf/common.bpf.h.
 const (
-	idAllowExec uint32 = 1 << 0
-	idAllowOpen uint32 = 1 << 1
-	idDenied    uint32 = 1 << 2
+	idAllowExec   uint32 = 1 << 0
+	idAllowOpen   uint32 = 1 << 1
+	idDenied      uint32 = 1 << 2
+	idWriteDenied uint32 = 1 << 3
+	idReadDenied  uint32 = 1 << 4
 )
 
 // watch-set values mirror watched_pids values in bpf/common.bpf.h.
@@ -112,6 +114,8 @@ var sharedMaps = map[string]bool{
 	"enforcement_mode": true,
 	"events":           true,
 	"preauth":          true,
+	"watch_degraded":   true,
+	"watched_task":     true,
 }
 
 // Loader is a live, attached BPF-LSM enforcer. It implements enforcer.Enforcer.
@@ -347,6 +351,41 @@ func (l *Loader) delWatch(pid uint32) error {
 	return nil
 }
 
+// WatchedValue reports the raw watched_pids entry for a tgid, if present. For
+// tests and diagnostics: present=false means the tgid is not in the watch set
+// (so any gating of it must come from the degraded real_parent walk).
+func (l *Loader) WatchedValue(pid uint32) (val uint8, present bool, err error) {
+	m := l.maps["watched_pids"]
+	if m == nil {
+		return 0, false, errors.New("loader: watched_pids missing")
+	}
+	e := m.Lookup(pid, &val)
+	if errors.Is(e, ebpf.ErrKeyNotExist) {
+		return 0, false, nil
+	}
+	if e != nil {
+		return 0, false, e
+	}
+	return val, true, nil
+}
+
+// SetWatchDegraded sets the degraded flag. In the degraded state, enforcement
+// hooks fall back to a bounded real_parent walk (watched_eff) so a descendant
+// of a watched process that escaped fork-propagation under watch-set exhaustion
+// is still gated. The kernel sets this itself on a fork-propagation overflow;
+// this setter exists for operator recovery and for tests.
+func (l *Loader) SetWatchDegraded(on bool) error {
+	m := l.maps["watch_degraded"]
+	if m == nil {
+		return errors.New("loader: watch_degraded missing")
+	}
+	v := uint8(0)
+	if on {
+		v = 1
+	}
+	return m.Update(uint32(0), v, ebpf.UpdateAny)
+}
+
 // ---- Enforcer: posture ---------------------------------------------------
 
 func (l *Loader) SetObserveMode(observe bool) error {
@@ -420,6 +459,38 @@ func (l *Loader) PreAuthorize(p enforcer.PreAuth) error {
 	}
 	l.sweepPreauth(m)
 	return nil
+}
+
+// PreAuthCountForInode counts the live (unexpired) file/exec grants whose
+// target inode is (id.Dev, id.Ino), across all tgids. For tests and
+// diagnostics: it is how the inode-invalidation on unlink/rename is observed
+// (a grant that outlived its inode would still be counted here). EV_CONNECT
+// grants carry an address in the target, not an inode, and are excluded.
+func (l *Loader) PreAuthCountForInode(id enforcer.FileID) (int, error) {
+	m := l.maps["preauth"]
+	if m == nil {
+		return 0, errors.New("loader: preauth missing")
+	}
+	var tgt [16]byte
+	binary.LittleEndian.PutUint64(tgt[0:8], id.Dev)
+	binary.LittleEndian.PutUint64(tgt[8:16], id.Ino)
+	const kindConnect = 5 // EV_CONNECT in the kernel enum
+	now := monotonicNow()
+	var (
+		k  preauthKey
+		dl uint64
+		n  int
+	)
+	it := m.Iterate()
+	for it.Next(&k, &dl) {
+		if dl <= now || k.Kind == kindConnect {
+			continue
+		}
+		if k.Tgt == tgt {
+			n++
+		}
+	}
+	return n, it.Err()
 }
 
 // sweepPreauth removes expired entries. Correctness never depends on it (the
@@ -512,6 +583,56 @@ func (l *Loader) clearVerdict(k fileID, bits uint32) error {
 
 // AllowExec marks an inode exec-allowed (used when programming a policy).
 func (l *Loader) AllowExec(id enforcer.FileID) error { return l.setVerdict(id, idAllowExec) }
+
+// WriteDenyInode seals an inode write-protected: a watched write-open of it is
+// refused through any name, so a concrete protected file's protection follows
+// the inode and cannot be shed by a hardlink alias or an ancestor rename. The
+// compiler sets this for concrete file-deny rules; Program applies it.
+func (l *Loader) WriteDenyInode(id enforcer.FileID) error { return l.setVerdict(id, idWriteDenied) }
+
+// UnWriteDenyInode clears the inode write-deny seal.
+func (l *Loader) UnWriteDenyInode(id enforcer.FileID) error {
+	return l.clearVerdict(fileID{Dev: id.Dev, Ino: id.Ino}, idWriteDenied)
+}
+
+// UnAllowExec clears the inode exec-allow bit.
+func (l *Loader) UnAllowExec(id enforcer.FileID) error {
+	return l.clearVerdict(fileID{Dev: id.Dev, Ino: id.Ino}, idAllowExec)
+}
+
+// ReadDenyInode seals an inode read-confidential: a watched process may not open
+// it (read or write), receive an fd to it, map it, or read through an already-
+// open fd. Scoped to watched processes and posture-gated, so the daemon and the
+// operator keep their own access. The compiler sets this for file rules marked
+// confidential; Program applies it. Setting it also arms the per-read fast-path
+// flag so the read hot path does work only while confidentiality is in use.
+func (l *Loader) ReadDenyInode(id enforcer.FileID) error {
+	if err := l.setVerdict(id, idReadDenied); err != nil {
+		return err
+	}
+	return l.setHaveReadDenied(true)
+}
+
+// UnReadDenyInode clears the inode read-confidential seal. It does NOT disarm
+// the fast-path flag: clearing it precisely would need a live count of sealed
+// inodes, and leaving the flag armed only keeps a cheap per-read identity check
+// running (fail-safe), which a fresh policy load resets.
+func (l *Loader) UnReadDenyInode(id enforcer.FileID) error {
+	return l.clearVerdict(fileID{Dev: id.Dev, Ino: id.Ino}, idReadDenied)
+}
+
+// setHaveReadDenied arms (or clears) the have_read_denied fast-path flag.
+func (l *Loader) setHaveReadDenied(on bool) error {
+	m := l.maps["have_read_denied"]
+	if m == nil {
+		return errors.New("loader: have_read_denied missing")
+	}
+	v := uint8(0)
+	if on {
+		v = 1
+	}
+	return m.Update(uint32(0), v, ebpf.UpdateAny)
+}
 
 // DumpVerdicts reads back the verdict_by_id map (diagnostics/tests).
 func (l *Loader) DumpVerdicts() map[enforcer.FileID]uint32 {
@@ -958,8 +1079,17 @@ func (l *Loader) Program(me *compile.MapEntries) (deferred []policy.EgressRule, 
 			return nil, err
 		}
 	}
+	var anyReadDenied bool
 	for id, bits := range me.Verdicts {
 		if err := l.setVerdict(id, bits); err != nil {
+			return nil, err
+		}
+		if bits&idReadDenied != 0 {
+			anyReadDenied = true
+		}
+	}
+	if anyReadDenied {
+		if err := l.setHaveReadDenied(true); err != nil {
 			return nil, err
 		}
 	}
@@ -996,7 +1126,24 @@ func (l *Loader) Program(me *compile.MapEntries) (deferred []policy.EgressRule, 
 				}
 				continue
 			}
-			if err := l.egress(net.ParseIP(r.Host), uint16(r.Port), verdicts[rank]); err != nil {
+			ip := net.ParseIP(r.Host)
+			if r.Port == 0 {
+				// A portless rule means "this address on any port". The exact
+				// egress_verdict map is keyed on a real destination port and is
+				// only ever looked up with one, so a port-0 exact entry would
+				// never match - the rule would be a silent no-op. Program it as
+				// a host-route in the port-agnostic CIDR trie, exactly as the
+				// resolved-hostname path does (ResolveAndProgram / hostRoute).
+				n := hostRoute(ip)
+				if n == nil {
+					return nil, fmt.Errorf("loader: bad ip %q", r.Host)
+				}
+				if err := l.cidr(n, verdicts[rank]); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			if err := l.egress(ip, uint16(r.Port), verdicts[rank]); err != nil {
 				return nil, err
 			}
 		}

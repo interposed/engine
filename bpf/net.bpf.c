@@ -23,6 +23,11 @@ char LICENSE[] SEC("license") = "GPL";
 #define NETLINK_ROUTE 0
 #define NETLINK_KOBJECT_UEVENT 15
 #define SOCK_RAW 3
+#define SOCK_STREAM 1
+#define SOCK_DGRAM 2
+#define SOCK_TYPE_MASK 0xf
+#define IPPROTO_TCP 6
+#define IPPROTO_UDP 17
 
 /* egress_verdict: key is family(2) + addr(16, v4 in the low 4 after mapping
  * normalization) + port(2), value is 1 allow / 2 deny / 3 quarantine (held:
@@ -204,12 +209,7 @@ struct {
 #define DNS_TYPE_A 1
 #define DNS_TYPE_AAAA 28
 #define MSG_ERRQUEUE_FLAG 0x2000
-
-static __always_inline __u8 watched_val(__u32 tgid)
-{
-	__u8 *w = bpf_map_lookup_elem(&watched_pids, &tgid);
-	return w ? *w : 0;
-}
+#define MSG_TRUNC_FLAG 0x20
 
 /* net_verdict: 0 allow, -EPERM deny. Shared by connect and sendmsg. Normalizes
  * a v4-mapped IPv6 address to AF_INET so a mapped form cannot slip the floor.
@@ -254,13 +254,25 @@ lookup:
 		 * Checked before the configurable verdict so a loose default-allow policy
 		 * cannot be a path to it. Deliberately NOT extended to RFC1918 / v6 ULA,
 		 * which legitimate local traffic uses and which belong in explicit policy,
-		 * not core's floor. The connect/sendmsg caller routes this through
-		 * observe_on(), so in observe mode it is recorded and allowed like any
-		 * other deny. */
+		 * not core's floor. The floor is an INTEGRITY denial: it returns the
+		 * -EACCES sentinel, which the connect/sendmsg caller keeps hard in either
+		 * posture (unlike a policy deny, which observe records and allows), so an
+		 * observe rollout cannot be a window to the metadata endpoint. It also
+		 * covers the v6 encodings of the v4 range that the rest of the stack
+		 * (CIDR tries, DNS learner) twins into: NAT64 64:ff9b::/96 and 6to4
+		 * 2002::/16 wrapping 169.254/16. */
 		if (k.family == AF_INET && k.addr[0] == 169 && k.addr[1] == 254)
-			return -EPERM;
-		if (k.family == AF_INET6 && k.addr[0] == 0xfe && (k.addr[1] & 0xc0) == 0x80)
-			return -EPERM;
+			return -EACCES;
+		if (k.family == AF_INET6) {
+			if (k.addr[0] == 0xfe && (k.addr[1] & 0xc0) == 0x80)
+				return -EACCES; /* fe80::/10 */
+			if (k.addr[0] == 0x00 && k.addr[1] == 0x64 && k.addr[2] == 0xff &&
+			    k.addr[3] == 0x9b && k.addr[12] == 169 && k.addr[13] == 254)
+				return -EACCES; /* NAT64 64:ff9b::169.254.x.x */
+			if (k.addr[0] == 0x20 && k.addr[1] == 0x02 && k.addr[2] == 169 &&
+			    k.addr[3] == 254)
+				return -EACCES; /* 6to4 2002:a9fe::/32 */
+		}
 
 		/* Build the v6-space LPM query once: a v4 address is matched as its
 		 * ::ffff:a.b.c.d form so one pair of tries covers both families. */
@@ -352,7 +364,23 @@ static __always_inline int gate_sockaddr(__u32 tgid, struct sockaddr *uaddr)
 		__u16 port = bpf_ntohs(BPF_CORE_READ(in6, sin6_port));
 		return net_verdict(tgid, AF_INET6, a, port);
 	}
-	return 0; /* non-IP handled by the AF_UNIX path / socket_create */
+	if (family == AF_UNIX) {
+		/* M1: a watched process's AF_UNIX egress - connect or addressed
+		 * sendto to a local socket such as a container control socket, a
+		 * local proxy, or a logging socket - is a containment channel that
+		 * can relay to the network. Gate it on the egress default: denied
+		 * under default-deny (containment), allowed under default-allow.
+		 * There is no address floor for a path, and no per-path policy
+		 * surface yet, so the posture default is the decision; the caller
+		 * routes a deny through observe_on() and emits it like any egress
+		 * deny, so it is auditable and preauth-approvable. */
+		__u32 z = 0;
+		__u8 *d = bpf_map_lookup_elem(&default_egress, &z);
+		if (d && *d == 1)
+			return 0;
+		return -EPERM;
+	}
+	return 0; /* other non-IP families are gated at socket_create */
 }
 
 SEC("lsm/socket_connect")
@@ -361,36 +389,139 @@ int BPF_PROG(core_connect, struct socket *sock, struct sockaddr *address, int ad
 	if (ret != 0)
 		return lsm_ret(ret);
 	__u32 tgid = bpf_get_current_pid_tgid() >> 32;
-	__u8 w = watched_val(tgid);
+	__u8 w = watched_eff(tgid);
 	if (w == 0)
 		return 0;
 	int v = gate_sockaddr(tgid, address);
 	if (v != 0) {
 		struct file_id z = {};
-		emit(tgid, EV_CONNECT, z, observe_on(), 0, 0);
-		return observe_on() ? 0 : v;
+		int hard = (v == -EACCES); /* integrity floor: hard in either posture */
+		emit(tgid, EV_CONNECT, z, hard ? 0 : observe_on(), 0, 0);
+		return (hard || !observe_on()) ? -EPERM : 0;
 	}
 	return 0;
 }
 
 /* H2: sendmsg runs the SAME decision as connect, and for BOTH fully-watched and
  * egress-only (value 2) pids, closing the UDP / raw / TCP-Fast-Open exfil hole. */
+/* netlink_write_denied: a watched process may use NETLINK_ROUTE to READ (ip/ss,
+ * glibc getaddrinfo), but a WRITE op - creating a tunnel netdev, adding a route,
+ * setting an address - lets it make the kernel emit traffic outside the socket
+ * hooks (RTM_NEWLINK of a gre/ipip device whose encapsulation bypasses egress).
+ * rtnetlink message types follow NEW/DEL/GET/SET = base+0/1/2/3, so a GET (the
+ * reads an agent legitimately needs) is type%4==2; NEW/DEL/SET are writes. Only
+ * the single-buffer send is parsed; others are allowed (documented gap). */
+/* netlink_write_denied: a watched process may READ over NETLINK_ROUTE (glibc /
+ * musl getaddrinfo, ss) but not WRITE (create a tunnel netdev, add a route) -
+ * a write makes the kernel emit traffic outside the socket hooks. A write is
+ * hard to classify from an unbounded, possibly multi-message or multi-iovec
+ * send, so this ALLOWLISTS the one shape a legitimate read takes - a single
+ * RTM_GET (or NLMSG control) request in a single user buffer, which is exactly
+ * what getaddrinfo/ss send via sendto() - and DENIES everything else: a
+ * non-GET type (write), more than one message in the buffer, a non-UBUF
+ * iterator (the iovec path iproute2 uses for writes), or an unreadable buffer.
+ * Fail-closed on anything it cannot prove is a single read. */
+static __always_inline int netlink_write_denied(struct socket *sock, struct msghdr *msg)
+{
+	struct sock *sk = BPF_CORE_READ(sock, sk);
+	if (!sk)
+		return 0;
+	if (BPF_CORE_READ(sk, __sk_common.skc_family) != AF_NETLINK)
+		return 0;
+	if (BPF_CORE_READ(sk, sk_protocol) != NETLINK_ROUTE)
+		return 0;
+	/* Only a single user buffer is parseable; iovec/other iterators (iproute2's
+	 * write path) cannot be classified here, so deny them. */
+	if (!bpf_core_enum_value_exists(enum iter_type, ITER_UBUF) ||
+	    BPF_CORE_READ(msg, msg_iter.iter_type) !=
+		    bpf_core_enum_value(enum iter_type, ITER_UBUF))
+		return 1;
+	void *ubuf = BPF_CORE_READ(msg, msg_iter.ubuf);
+	__u64 count = BPF_CORE_READ(msg, msg_iter.count);
+	if (!ubuf || count < 16)
+		return 1;
+	struct nlhdr {
+		__u32 len;
+		__u16 type;
+	} h = {};
+	if (bpf_probe_read_user(&h, sizeof(h), ubuf))
+		return 1;
+	if (h.type >= 16 && (h.type & 3) != 2)
+		return 1; /* a non-GET rtnetlink type: a write */
+	/* Reject a buffer that carries more than this one message (a GET up front
+	 * hiding a write behind it): the single message must cover the buffer. */
+	__u64 aligned = ((__u64)h.len + 3) & ~(__u64)3;
+	if (h.len < 16 || aligned < count)
+		return 1;
+	return 0; /* a single RTM_GET / control request: a read, allowed */
+}
+
 SEC("lsm/socket_sendmsg")
 int BPF_PROG(core_sendmsg, struct socket *sock, struct msghdr *msg, int size, int ret)
 {
 	if (ret != 0)
 		return lsm_ret(ret);
 	__u32 tgid = bpf_get_current_pid_tgid() >> 32;
-	if (watched_val(tgid) == 0)
+	if (watched_eff(tgid) == 0)
 		return 0;
+	if (netlink_write_denied(sock, msg)) {
+		struct file_id z = {};
+		__u8 obs = observe_on();
+		emit(tgid, EV_CONNECT, z, obs, "(rtnetlink-write)", 17);
+		return obs ? 0 : -EPERM;
+	}
 	struct sockaddr *name = BPF_CORE_READ(msg, msg_name);
-	if (!name)
-		return 0; /* connected socket: already gated at connect */
-	int v = gate_sockaddr(tgid, name);
+	int v;
+	if (!name) {
+		/* Connected socket, no per-message destination. Do NOT assume connect
+		 * gated it: a socket connected before this process was watched (the
+		 * --pid attach case, or an fd inherited from an unwatched parent) was
+		 * never evaluated. Re-judge the socket's actual peer here, so every
+		 * send is checked against the policy regardless of when connect ran. */
+		struct sock *sk = BPF_CORE_READ(sock, sk);
+		if (!sk)
+			return 0;
+		__u16 fam = BPF_CORE_READ(sk, __sk_common.skc_family);
+		if (fam == AF_UNIX) {
+			/* A connected AF_UNIX socket (connected before the watch, inherited,
+			 * or a socketpair that never called connect) never passed through
+			 * gate_sockaddr, so apply the same egress-default gate here. */
+			__u32 z = 0;
+			__u8 *d = bpf_map_lookup_elem(&default_egress, &z);
+			v = (d && *d == 1) ? 0 : -EPERM;
+		} else if (fam == AF_INET) {
+			__u32 d = BPF_CORE_READ(sk, __sk_common.skc_daddr);
+			__u16 port = bpf_ntohs(BPF_CORE_READ(sk, __sk_common.skc_dport));
+			if (d == 0 && port == 0)
+				return 0; /* unconnected: nothing to judge */
+			__u8 a[16] = {};
+			__builtin_memcpy(a, &d, 4);
+			v = net_verdict(tgid, AF_INET, a, port);
+		} else if (fam == AF_INET6) {
+			__u8 a[16] = {};
+			bpf_core_read(a, 16, &sk->__sk_common.skc_v6_daddr);
+			__u16 port = bpf_ntohs(BPF_CORE_READ(sk, __sk_common.skc_dport));
+			__u64 hi = *(__u64 *)a, lo = *(__u64 *)(a + 8);
+			if (hi == 0 && lo == 0 && port == 0)
+				return 0; /* unconnected */
+			v = net_verdict(tgid, AF_INET6, a, port);
+		} else {
+			return 0;
+		}
+		if (v != 0) {
+			struct file_id z = {};
+			int hard = (v == -EACCES);
+			emit(tgid, EV_CONNECT, z, hard ? 0 : observe_on(), 0, 0);
+			return (hard || !observe_on()) ? -EPERM : 0;
+		}
+		return 0;
+	}
+	v = gate_sockaddr(tgid, name);
 	if (v != 0) {
 		struct file_id z = {};
-		emit(tgid, EV_CONNECT, z, observe_on(), 0, 0);
-		return observe_on() ? 0 : v;
+		int hard = (v == -EACCES); /* integrity floor: hard in either posture */
+		emit(tgid, EV_CONNECT, z, hard ? 0 : observe_on(), 0, 0);
+		return (hard || !observe_on()) ? -EPERM : 0;
 	}
 	return 0;
 }
@@ -412,15 +543,28 @@ int BPF_PROG(core_socket_create, int family, int type, int protocol, int kern, i
 	if (kern)
 		return 0;
 	__u32 tgid = bpf_get_current_pid_tgid() >> 32;
-	if (watched_val(tgid) == 0)
+	if (watched_eff(tgid) == 0)
 		return 0;
 
 	switch (family) {
 	case AF_INET:
 	case AF_INET6:
-		if (type == SOCK_RAW)
-			goto deny; /* no raw IP sockets for a watched agent */
-		return 0;
+		/* Allowlist by (type, protocol): a watched agent needs only TCP and
+		 * UDP. Allow STREAM/DGRAM with the default protocol (0, which the
+		 * kernel resolves to TCP/UDP) or the explicit TCP/UDP number; deny
+		 * everything else. This structurally closes SOCK_RAW, SOCK_SEQPACKET,
+		 * DCCP, and SCTP - which is reachable as SOCK_SEQPACKET AND as
+		 * SOCK_STREAM/SOCK_DGRAM with an explicit IPPROTO_SCTP, so a type-only
+		 * allowlist is not enough. Association setup for SCTP/DCCP bypasses
+		 * socket_connect, so the socket must not be creatable at all. */
+		{
+			int t = type & SOCK_TYPE_MASK;
+			if (t == SOCK_STREAM && (protocol == 0 || protocol == IPPROTO_TCP))
+				return 0;
+			if (t == SOCK_DGRAM && (protocol == 0 || protocol == IPPROTO_UDP))
+				return 0;
+			goto deny;
+		}
 	case AF_UNIX:
 		return 0;
 	case AF_NETLINK:
@@ -618,8 +762,16 @@ static __always_inline int dns_observe(struct sock *sk, struct msghdr *msg,
 		return 0;
 	if (flags & MSG_ERRQUEUE_FLAG)
 		return 0;
+	/* MSG_TRUNC makes recvmsg return the full datagram length while copying only
+	 * the (smaller) buffer length, so the return value no longer bounds the
+	 * bytes actually in the user buffer: the tail past the copy is the process's
+	 * own memory. Do not parse a truncated receive - a watched process could
+	 * otherwise pre-fill the tail with a forged answer and self-inject into the
+	 * learned set. A genuine resolver read never needs MSG_TRUNC. */
+	if (flags & MSG_TRUNC_FLAG)
+		return 0;
 	__u32 tgid = bpf_get_current_pid_tgid() >> 32;
-	if (watched_val(tgid) == 0)
+	if (watched_eff(tgid) == 0)
 		return 0;
 
 	/* Only datagrams from a nameserver port (see the trust note above). The
@@ -886,7 +1038,7 @@ int BPF_PROG(core_sendmsg_sni, struct socket *sock, struct msghdr *msg, int size
 	if (ret != 0)
 		return lsm_ret(ret);
 	__u32 tgid = bpf_get_current_pid_tgid() >> 32;
-	if (watched_val(tgid) == 0)
+	if (watched_eff(tgid) == 0)
 		return 0;
 	int v = sni_denied(msg, size);
 	if (v != 0) {
