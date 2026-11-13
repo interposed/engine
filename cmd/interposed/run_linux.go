@@ -28,9 +28,12 @@ import (
 func runCmd(args []string) int {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	var (
-		observe = fs.Bool("observe", false, "OBSERVE posture: record would-denies, block nothing")
-		pid     = fs.Int("pid", 0, "attach to an already-running process tree by pid, instead of spawning a command")
-		approve = fs.Bool("approve", true, "on an unknown (quarantined) binary, prompt to allow/deny on the terminal; off, or no terminal, holds it")
+		observe   = fs.Bool("observe", false, "OBSERVE posture: record would-denies, block nothing")
+		pid       = fs.Int("pid", 0, "attach to an already-running process tree by pid, instead of spawning a command")
+		approve   = fs.Bool("approve", true, "on an unknown (quarantined) binary, prompt to allow/deny on the terminal; off, or no terminal, holds it")
+		policyKey = fs.String("policy-key", "", "require the policy to carry a valid detached ed25519 signature (<policy>.sig) verifying against this PEM public key; refuse to start otherwise")
+		profile   = fs.String("profile", "", "select a named profile from the policy's `profiles:` map; empty uses the base policy")
+		limitsCfg = fs.String("limits-config", "", "path to a machine-level limits file (same fields as the policy limits: block) applied as a resource-limit ceiling to every run; default reads "+policy.DefaultMachineLimitsPath+" if present, else machine limits are off")
 	)
 	fs.Usage = func() {
 		fmt.Fprint(os.Stderr, `usage:
@@ -42,6 +45,24 @@ flags:
   --pid <pid>      attach to an existing tree instead of spawning
   --approve        prompt allow/deny on an unknown binary (default on; needs a
                    terminal). Off, or no terminal: unknown binaries are held.
+  --policy-key <pub.pem>
+                   require a valid detached signature (<policy>.sig) against this
+                   ed25519 public key before loading; refuse to start otherwise.
+                   Provenance, not tamper-resistance (docs/SIGNING.md).
+  --profile <name> select a named profile from the policy's profiles: map
+                   (an unknown name falls back to the base policy, never to allow).
+  --limits-config <path>
+                   machine-level limits file (same fields as limits:) applied as
+                   a ceiling to every run. Default: read /etc/interposed/limits.yaml
+                   if present, else machine limits are off. A policy may lower the
+                   ceiling per run but never raise it.
+
+A policy may carry a limits: block. The rlimit tier (cpu_seconds, memory_bytes,
+file_size_bytes, open_files, processes) is applied with setrlimit. The cgroup v2
+tier (memory_max_bytes, pids_max, cpu_percent) is applied per run via a transient
+cgroup (per-tree and accurate; needs a cgroup v2 host). A machine-level limits
+file sets a ceiling over every run on the box (off unless present); the per-run
+policy limits can only tighten it further.
 
 Allowed binaries run; denied binaries are blocked; an unknown binary is
 quarantined (blocked, recorded, held) -- or, with --approve on a terminal,
@@ -78,11 +99,85 @@ on stderr.
 		return 2
 	}
 
-	p, err := policy.Load(policyPath)
+	// --policy-key requires a verified signature before the policy is loaded, so
+	// the enforcer never programs an unverified policy. Without it, the policy is
+	// a trusted local file (the open-core default). Signing is provenance, not
+	// tamper-resistance: a hostile root can still bypass it (see docs/SIGNING.md).
+	var (
+		p   *policy.Policy
+		err error
+	)
+	if *policyKey != "" {
+		pubPEM, rerr := os.ReadFile(*policyKey)
+		if rerr != nil {
+			fmt.Fprintf(os.Stderr, "interposed run: policy key: %v\n", rerr)
+			return 1
+		}
+		src := defaults.SignedFilePolicySource{Path: policyPath, PubPEM: pubPEM}
+		p, err = src.Load(context.Background())
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "interposed run: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(os.Stderr, "interposed: policy signature VERIFIED against %s\n", *policyKey)
+	} else {
+		p, err = policy.Load(policyPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "interposed run: %v\n", err)
+			return 1
+		}
+	}
+	var cfgLimits runner.Rlimits
+	var cgLimits runner.CgroupLimits
+	// Select a named profile (a sub-policy) if asked. An unknown name falls back
+	// to the base policy (never to allow); warn so a typo is not silent.
+	if *profile != "" {
+		sel := p.Profile(*profile)
+		if sel == p && p.Profiles[*profile] == nil {
+			fmt.Fprintf(os.Stderr, "interposed run: no profile %q in policy; using the base policy\n", *profile)
+		} else {
+			fmt.Fprintf(os.Stderr, "interposed: profile %q selected\n", *profile)
+		}
+		p = sel
+	}
+
+	// Machine-level limits: a central, default-off ceiling an operator sets once
+	// for the whole box (the platform's machine-wide limits toggle plugs in here),
+	// orthogonal to the per-policy limits: block. The default path is read only if
+	// present (absent = machine limits off); an explicit --limits-config must
+	// exist, and a malformed file is fail-closed. A policy may lower the ceiling
+	// per run but never raise it.
+	machPath, required := policy.DefaultMachineLimitsPath, false
+	if *limitsCfg != "" {
+		machPath, required = *limitsCfg, true
+	}
+	machLimits, err := policy.LoadMachineLimits(machPath, required)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "interposed run: %v\n", err)
 		return 1
 	}
+	if machLimits != nil {
+		fmt.Fprintf(os.Stderr, "interposed: machine limits ceiling applied from %s\n", machPath)
+	}
+
+	// Resource limits from the (selected) policy, tightened under the machine
+	// ceiling, applied to the spawned tree. The rlimit tier (setrlimit) is the
+	// portable floor; the cgroup v2 tier is per-tree and accurate where present.
+	if eff := policy.TightenLimits(machLimits, p.Limits); eff != nil {
+		cfgLimits = runner.Rlimits{
+			CPUSeconds:    eff.CPUSeconds,
+			MemoryBytes:   eff.MemoryBytes,
+			FileSizeBytes: eff.FileSizeBytes,
+			OpenFiles:     eff.OpenFiles,
+			Processes:     eff.Processes,
+		}
+		cgLimits = runner.CgroupLimits{
+			MemoryMaxBytes: eff.MemoryMaxBytes,
+			PidsMax:        eff.PidsMax,
+			CPUPercent:     eff.CPUPercent,
+		}
+	}
+
 	me, err := compile.Compile(p, compile.StatResolver)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "interposed run: compile policy: %v\n", err)
@@ -90,6 +185,9 @@ on stderr.
 	}
 	for _, u := range me.Unresolved {
 		fmt.Fprintf(os.Stderr, "interposed run: warning: exec rule path not on disk, skipped: %s\n", u)
+	}
+	for _, r := range me.UnenforcedEgress {
+		fmt.Fprintf(os.Stderr, "interposed run: warning: %s egress rule for %q path %q is URL-level only and is NOT enforced by this runtime (no URL gate is wired); the host connection stays open\n", r.Action, r.Host, r.Path)
 	}
 
 	ld, err := loader.New()
@@ -114,7 +212,18 @@ on stderr.
 			return 1
 		}
 		for _, r := range failed {
-			fmt.Fprintf(os.Stderr, "interposed run: warning: egress host %q did not resolve; rule not programmed (unreachable under default-deny)\n", r.Host)
+			// A deny rule that could not be programmed is fail-open under
+			// default-allow: the host stays reachable by address. In enforce
+			// posture that is unacceptable, so refuse to run rather than
+			// silently drop a written deny. (Under default-deny the host is
+			// already unreachable, and an allow that failed to resolve only
+			// loses reach - both are safe to warn and continue.)
+			enforcing := !(*observe || p.Posture == policy.Observe)
+			if r.Action == policy.Deny && p.Defaults.Egress == policy.Allow && enforcing {
+				fmt.Fprintf(os.Stderr, "interposed run: egress deny host %q did not resolve and cannot be enforced under default-allow egress; refusing to run (fail-closed)\n", r.Host)
+				return 1
+			}
+			fmt.Fprintf(os.Stderr, "interposed run: warning: egress host %q did not resolve; rule not programmed\n", r.Host)
 		}
 		// Every ALLOWED name also feeds the in-kernel DNS observer, so the
 		// addresses a watched process actually resolves are learned as they
@@ -127,6 +236,14 @@ on stderr.
 			case policy.Allow:
 				if err := ld.AllowName(r.Host); err != nil {
 					fmt.Fprintf(os.Stderr, "interposed run: warning: observer pattern %q: %v\n", r.Host, err)
+				}
+				// The in-kernel DNS observer learns addresses port-agnostically,
+				// so a port-scoped allow becomes any-port on every address the
+				// name resolves to. The resolve-at-load path still programs the
+				// exact ip:port, but the learned set widens it. Say so rather
+				// than silently grant a broader port scope than the author wrote.
+				if r.Port != 0 {
+					fmt.Fprintf(os.Stderr, "interposed run: warning: host %q is allowed on port %d, but addresses learned from the DNS observer are reachable on ANY port; use a cidr/ip rule for a hard port scope\n", r.Host, r.Port)
 				}
 			case policy.Deny:
 				// Deny names also land in the SNI deny set: exact names gain
@@ -157,6 +274,8 @@ on stderr.
 		Sink:    defaults.NewOCSFSink(os.Stdout),
 		Status:  os.Stderr,
 		Resolve: compile.StatResolver,
+		Limits:  cfgLimits,
+		Cgroup:  cgLimits,
 	}
 	// Basic approval (the open-core moat): on an unknown binary, prompt to
 	// allow/deny on the terminal. Only in enforce posture (observe holds
