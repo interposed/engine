@@ -8,6 +8,7 @@ package defaults
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"sync"
@@ -29,6 +30,41 @@ func (f FilePolicySource) Load(ctx context.Context) (*policy.Policy, error) {
 	return policy.Load(f.Path)
 }
 func (f FilePolicySource) Changed() <-chan struct{} { return nil }
+
+// SignedFilePolicySource loads a policy file ONLY if a detached ed25519
+// signature over its exact bytes verifies against PubPEM. A missing signature, a
+// wrong key, or a policy altered after signing is a hard error, so the enforcer
+// never runs on an unverified policy. SigPath defaults to Path + ".sig".
+//
+// This gives provenance (the policy is the one the key holder signed), not
+// tamper-resistance: a hostile root can still ignore it. See policy.Verify and
+// docs/SIGNING.md. It stays static like FilePolicySource; a live, revocation-
+// aware signed roster is the platform's PolicySource.
+type SignedFilePolicySource struct {
+	Path    string
+	SigPath string // default: Path + ".sig"
+	PubPEM  []byte // the authority public key, PEM PKIX
+}
+
+func (s SignedFilePolicySource) Load(ctx context.Context) (*policy.Policy, error) {
+	data, err := os.ReadFile(s.Path)
+	if err != nil {
+		return nil, fmt.Errorf("policy: read %s: %w", s.Path, err)
+	}
+	sigPath := s.SigPath
+	if sigPath == "" {
+		sigPath = s.Path + ".sig"
+	}
+	sig, err := os.ReadFile(sigPath)
+	if err != nil {
+		return nil, fmt.Errorf("policy: read signature %s: %w", sigPath, err)
+	}
+	if err := policy.Verify(data, sig, s.PubPEM); err != nil {
+		return nil, err
+	}
+	return policy.Parse(data)
+}
+func (s SignedFilePolicySource) Changed() <-chan struct{} { return nil }
 
 // StaticPolicySource serves an in-memory policy (for tests and embedding).
 type StaticPolicySource struct{ Policy *policy.Policy }
@@ -70,10 +106,14 @@ type ocsfRecord struct {
 
 func (s *OCSFSink) Emit(ctx context.Context, ev *enforcer.Event) error {
 	// Prefer the runtime's own disposition (allow/deny/quarantine/observe); fall
-	// back to the raw WouldDeny flag for a backend event that was never classified.
+	// back to the raw WouldDeny flag for a backend event that was never
+	// classified. An unclassified backend event exists only because the backend
+	// refused (or, in observe posture, would have refused) the action - an
+	// allowed action never emits - so the fallback must never claim "allow"
+	// (audit finding core:audit-stream:nonexec-deny-labeled-allow, run-4).
 	decision := string(ev.Disposition)
 	if decision == "" {
-		decision = "allow"
+		decision = "deny"
 		if ev.WouldDeny {
 			decision = "would-deny"
 		}
@@ -137,6 +177,7 @@ func (AutoAllow) Decide(context.Context, seam.ApprovalRequest) (enforcer.Decisio
 // compile-time assertions.
 var (
 	_ seam.PolicySource     = FilePolicySource{}
+	_ seam.PolicySource     = SignedFilePolicySource{}
 	_ seam.PolicySource     = StaticPolicySource{}
 	_ seam.AuditSink        = (*OCSFSink)(nil)
 	_ seam.IdentityResolver = AnonymousIdentity{}

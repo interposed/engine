@@ -451,3 +451,26 @@ func TestDecideURLQuarantinePathScoped(t *testing.T) {
 		t.Errorf("connection level = %q, want allow (the hold lives at the URL layer)", a)
 	}
 }
+
+// TestParseRejectsUnknownKey pins the YAML strict-decode fix: an unknown or
+// misspelled key is an error, not a silent drop that erases protections.
+func TestParseRejectsUnknownKey(t *testing.T) {
+	for _, y := range []string{
+		"version: 1\nname: t\ndefaults: {egress: allow}\neggress:\n  - {action: deny, host: evil.com}\n",
+		"version: 1\nname: t\negress:\n  - {action: deny, hosts: evil.com}\n",
+	} {
+		if _, err := Parse([]byte(y)); err == nil {
+			t.Errorf("Parse accepted an unknown key (silent drop):\n%s", y)
+		}
+	}
+}
+
+// TestValidateRejectsMatcherlessEgress pins that an egress rule with no host,
+// cidr, or port is refused rather than silently matching nothing.
+func TestValidateRejectsMatcherlessEgress(t *testing.T) {
+	p := &Policy{Egress: []EgressRule{{Action: Deny}}}
+	p.Normalize()
+	if err := p.Validate(); err == nil {
+		t.Error("Validate accepted a matcher-less egress rule")
+	}
+}

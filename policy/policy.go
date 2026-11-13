@@ -49,6 +49,7 @@ type Policy struct {
 	Egress   []EgressRule       `yaml:"egress" json:"egress"`
 	Exec     []ExecRule         `yaml:"exec" json:"exec"`
 	File     []FileRule         `yaml:"file" json:"file"`
+	Limits   *Limits            `yaml:"limits,omitempty" json:"limits,omitempty"`
 	Profiles map[string]*Policy `yaml:"profiles,omitempty" json:"profiles,omitempty"`
 }
 
@@ -95,10 +96,44 @@ type ExecRule struct {
 }
 
 // FileRule marks a path subtree for protection. A protected path has its writes
-// and deletes gated (Action quarantine or deny); reads are not gated by this rule.
+// and deletes gated (Action quarantine or deny). Reads are NOT gated by the
+// Action - coercive-lite is write+egress governance - UNLESS Confidential is
+// set, which additionally seals the file's inode read-confidential: a watched
+// process then cannot read it (open, fd-pass, mmap, or read an inherited fd).
+// Confidential applies only to a concrete regular file, not a subtree.
 type FileRule struct {
-	Action Action `yaml:"action" json:"action"`
-	Path   string `yaml:"path" json:"path"`
+	Action       Action `yaml:"action" json:"action"`
+	Path         string `yaml:"path" json:"path"`
+	Confidential bool   `yaml:"confidential,omitempty" json:"confidential,omitempty"`
+}
+
+// Limits are resource ceilings applied to the supervised process tree at spawn,
+// inherited across the exec of the target. A zero field is unset (the inherited
+// limit stands).
+//
+// Two tiers. The POSIX rlimit tier (CPUSeconds..Processes) is applied with
+// setrlimit(2) and is the portable floor; Processes maps to RLIMIT_NPROC, which
+// the kernel counts per real-UID, so it is a coarse cap on the whole uid rather
+// than this tree alone. The cgroup v2 tier (MemoryMaxBytes, PidsMax, CPUPercent)
+// is per-tree and accurate where rlimits are coarse: a real RSS ceiling that
+// OOM-kills, a per-tree process cap, and CPU bandwidth. The cgroup tier applies
+// only on a cgroup v2 host; see docs/CGROUP-LIMITS.md.
+type Limits struct {
+	CPUSeconds    uint64 `yaml:"cpu_seconds,omitempty" json:"cpu_seconds,omitempty"`         // RLIMIT_CPU
+	MemoryBytes   uint64 `yaml:"memory_bytes,omitempty" json:"memory_bytes,omitempty"`       // RLIMIT_AS
+	FileSizeBytes uint64 `yaml:"file_size_bytes,omitempty" json:"file_size_bytes,omitempty"` // RLIMIT_FSIZE
+	OpenFiles     uint64 `yaml:"open_files,omitempty" json:"open_files,omitempty"`           // RLIMIT_NOFILE
+	Processes     uint64 `yaml:"processes,omitempty" json:"processes,omitempty"`             // RLIMIT_NPROC (per-uid)
+
+	// cgroup v2 tier (applied on a cgroup v2 host; see docs/CGROUP-LIMITS.md):
+	MemoryMaxBytes uint64 `yaml:"memory_max_bytes,omitempty" json:"memory_max_bytes,omitempty"` // memory.max - RSS+cache ceiling, OOM-kills the tree
+	PidsMax        uint64 `yaml:"pids_max,omitempty" json:"pids_max,omitempty"`                 // pids.max - per-tree process/thread cap
+	CPUPercent     uint32 `yaml:"cpu_percent,omitempty" json:"cpu_percent,omitempty"`           // cpu.max - percent of one CPU (quota = percent/100 * period)
+}
+
+// HasCgroup reports whether any cgroup v2 tier field is set.
+func (l *Limits) HasCgroup() bool {
+	return l != nil && (l.MemoryMaxBytes != 0 || l.PidsMax != 0 || l.CPUPercent != 0)
 }
 
 // Normalize fills empty fields with safe (never allow) defaults and lowercases
@@ -135,6 +170,9 @@ func (p *Policy) Normalize() {
 		}
 		if sub.Defaults == (Defaults{}) {
 			sub.Defaults = p.Defaults
+		}
+		if sub.Limits == nil {
+			sub.Limits = p.Limits // a profile inherits the base limits unless it sets its own
 		}
 		sub.Normalize()
 	}
@@ -204,6 +242,13 @@ func (p *Policy) Validate() error {
 		}
 		if r.Port < 0 || r.Port > 65535 {
 			return fmt.Errorf("egress[%d]: port %d out of range", i, r.Port)
+		}
+		// A rule with no host, no cidr, and no port matches nothing - it is an
+		// author error (often a key typo that dropped the real matcher), and
+		// silently keeping it would make the operator believe a rule is active
+		// that enforces nothing. Reject it, as exec and file rules already do.
+		if r.Host == "" && r.CIDR == "" && r.Port == 0 {
+			return fmt.Errorf("egress[%d]: rule matches nothing (set host, cidr, or port)", i)
 		}
 		if r.Path != "" {
 			if r.Host == "" {
@@ -460,13 +505,25 @@ func hostMatch(rule, host string) bool {
 // semantics, so deny /work/.git applies inside allow /work - and on equal
 // specificity a deny wins. With no match, the file-write default applies.
 func (p *Policy) DecideFileWrite(path string) (Action, string) {
+	// Canonicalize before subtree matching so dot segments cannot make a path
+	// sit lexically under an allowed prefix while resolving elsewhere on disk
+	// ("/work/../etc/x" is judged as "/etc/x"), mirroring splitURL's Clean.
+	// A relative path has no stable subtree identity: held fail-closed.
+	// Audit finding enforcer/policy:DecideFileWrite:no-lexical-normalization-
+	// traversal (run-4). Clean is lexical only; symlink resolution remains the
+	// kernel tier's job.
+	path = gopath.Clean(path)
+	if !strings.HasPrefix(path, "/") {
+		return Quarantine, "file: non-absolute path"
+	}
 	best := -1
 	var act Action
 	for _, r := range p.File {
-		if !underPath(r.Path, path) {
+		rp := gopath.Clean(r.Path)
+		if !underPath(rp, path) {
 			continue
 		}
-		l := len(strings.TrimSuffix(r.Path, "/"))
+		l := len(strings.TrimSuffix(rp, "/"))
 		if l > best || (l == best && r.Action == Deny) {
 			best, act = l, r.Action
 		}
@@ -475,6 +532,36 @@ func (p *Policy) DecideFileWrite(path string) (Action, string) {
 		return act, "file: protected subtree"
 	}
 	return p.Defaults.FileWrite, "file: default"
+}
+
+// DecideFileRead returns the verdict for READING path. Reads are not
+// write-gated (coercive-lite is write+egress governance); the one read control
+// in the model is the Confidential seal: a FileRule with Confidential set names
+// a concrete file a watched process must not read, and the kernel enforces it
+// at open/mmap/fd-pass. This function gives the logic layer (the ACS guardian,
+// the no-op backend) the same verdict, so a guardian-only deployment honors the
+// seal too. Longest-match like DecideFileWrite; only a matching Confidential
+// rule denies, keeping plain deny subtrees write-only in kernel parity.
+func (p *Policy) DecideFileRead(path string) (Action, string) {
+	path = gopath.Clean(path)
+	if !strings.HasPrefix(path, "/") {
+		return Quarantine, "file: non-absolute path"
+	}
+	best, confidential := -1, false
+	for _, r := range p.File {
+		rp := gopath.Clean(r.Path)
+		if !underPath(rp, path) {
+			continue
+		}
+		l := len(strings.TrimSuffix(rp, "/"))
+		if l > best {
+			best, confidential = l, r.Confidential
+		}
+	}
+	if best >= 0 && confidential {
+		return Deny, "file: read-confidential seal"
+	}
+	return Allow, "file: read (not write-gated)"
 }
 
 // underPath reports whether target is prefix itself or a path beneath it.
