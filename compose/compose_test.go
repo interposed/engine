@@ -18,55 +18,51 @@ func base() (enforcer.Enforcer, seam.PolicySource, seam.AuditSink) {
 		defaults.NewOCSFSink(nil)
 }
 
-func TestTiers(t *testing.T) {
+func TestStates(t *testing.T) {
 	e, pol, aud := base()
 	id := defaults.AnonymousIdentity{}
 	gate := defaults.AutoAllow{}
-	mem := fakeMem{}
 
-	if c := Core(e, pol, aud); c.Tier() != TierCore {
-		t.Errorf("Core tier = %q", c.Tier())
+	if c := Enforcer(e, pol, aud); c.State() != StateEnforcer {
+		t.Errorf("Enforcer state = %q", c.State())
 	}
-	if c := Duo(e, pol, aud, id); c.Tier() != TierDuo {
-		t.Errorf("Duo tier = %q", c.Tier())
+	if c := Core(e, pol, aud, id, gate); c.State() != StateCore {
+		t.Errorf("Core state = %q", c.State())
 	}
-	if c := Trio(e, pol, aud, id, gate); c.Tier() != TierTrio {
-		t.Errorf("Trio tier = %q", c.Tier())
-	}
-	if c := Quattro(e, pol, aud, id, gate, mem); c.Tier() != TierQuattro {
-		t.Errorf("Quattro tier = %q", c.Tier())
+	if c := Core(e, pol, aud, id, gate).WithMemory(fakeMem{}); c.State() != StateCoreMem {
+		t.Errorf("Core+memory state = %q", c.State())
 	}
 }
 
-// TestCoreIsFailClosed pins that the standalone core denies an "ask" with no
-// human present (AutoDeny), never silently allows.
-func TestCoreIsFailClosed(t *testing.T) {
+// TestEnforcerAloneIsFailClosed pins that the standalone engine denies an "ask"
+// with no human present (AutoDeny), never silently allows.
+func TestEnforcerAloneIsFailClosed(t *testing.T) {
 	e, pol, aud := base()
-	c := Core(e, pol, aud)
+	c := Enforcer(e, pol, aud)
 	d, err := c.Approval.Decide(context.Background(), seam.ApprovalRequest{Kind: enforcer.KindExec})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if d != enforcer.DecisionDeny {
-		t.Errorf("core approval = %q, want deny (fail-closed)", d)
+		t.Errorf("enforcer-alone approval = %q, want deny (fail-closed)", d)
 	}
 }
 
 func TestValidateCatchesNil(t *testing.T) {
 	e, pol, aud := base()
-	c := Core(e, pol, aud)
+	c := Enforcer(e, pol, aud)
 	if err := c.Validate(); err != nil {
-		t.Errorf("valid core rejected: %v", err)
+		t.Errorf("valid enforcer composition rejected: %v", err)
 	}
 	c.Audit = nil
 	if err := c.Validate(); err == nil {
 		t.Error("nil audit sink not caught")
 	}
-	// quattro requires memory
-	q := Trio(e, pol, aud, defaults.AnonymousIdentity{}, defaults.AutoAllow{})
-	q.tier = TierQuattro
-	if err := q.Validate(); err == nil {
-		t.Error("quattro without memory not caught")
+	// The memory state requires its memory.
+	m := Core(e, pol, aud, defaults.AnonymousIdentity{}, defaults.AutoAllow{})
+	m.state = StateCoreMem
+	if err := m.Validate(); err == nil {
+		t.Error("memory state without memory not caught")
 	}
 }
 
