@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/interposed/core/enforcer"
+	"github.com/interposed/engine/enforcer"
 )
 
 // guardFixture is one policy whose rules and defaults produce quarantine

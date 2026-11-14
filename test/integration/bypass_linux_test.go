@@ -19,8 +19,8 @@ import (
 
 	"time"
 
-	"github.com/interposed/core/enforcer"
-	"github.com/interposed/core/policy"
+	"github.com/interposed/engine/enforcer"
+	"github.com/interposed/engine/policy"
 )
 
 // staticHosts is a DNS resolver answering from a fixed table, so a host-egress

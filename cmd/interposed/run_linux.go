@@ -10,12 +10,12 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/interposed/core/compile"
-	"github.com/interposed/core/enforcer"
-	"github.com/interposed/core/loader"
-	"github.com/interposed/core/policy"
-	"github.com/interposed/core/runner"
-	"github.com/interposed/core/seam/defaults"
+	"github.com/interposed/engine/compile"
+	"github.com/interposed/engine/enforcer"
+	"github.com/interposed/engine/loader"
+	"github.com/interposed/engine/policy"
+	"github.com/interposed/engine/runner"
+	"github.com/interposed/engine/seam/defaults"
 )
 
 // runCmd implements `interposed run`: load a policy, attach the BPF-LSM floor,

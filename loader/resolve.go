@@ -21,8 +21,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/interposed/core/enforcer"
-	"github.com/interposed/core/policy"
+	"github.com/interposed/engine/enforcer"
+	"github.com/interposed/engine/policy"
 )
 
 // HostResolver resolves a DNS name to its current address set. The default uses

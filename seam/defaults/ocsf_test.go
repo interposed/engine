@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/interposed/core/enforcer"
+	"github.com/interposed/engine/enforcer"
 )
 
 // An unclassified backend event exists only because the backend refused (or,

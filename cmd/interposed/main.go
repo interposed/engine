@@ -25,9 +25,9 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/interposed/core/compile"
-	"github.com/interposed/core/policy"
-	"github.com/interposed/core/runner"
+	"github.com/interposed/engine/compile"
+	"github.com/interposed/engine/policy"
+	"github.com/interposed/engine/runner"
 )
 
 // Version is set at build time with -ldflags "-X main.Version=...".

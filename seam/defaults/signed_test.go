@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/interposed/core/policy"
+	"github.com/interposed/engine/policy"
 )
 
 // A SignedFilePolicySource loads a policy whose detached signature verifies, and

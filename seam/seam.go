@@ -10,8 +10,8 @@ package seam
 import (
 	"context"
 
-	"github.com/interposed/core/enforcer"
-	"github.com/interposed/core/policy"
+	"github.com/interposed/engine/enforcer"
+	"github.com/interposed/engine/policy"
 )
 
 // PolicySource provides the policy the enforcer applies and signals when it

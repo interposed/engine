@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/interposed/core/compile"
-	"github.com/interposed/core/enforcer"
-	"github.com/interposed/core/loader"
+	"github.com/interposed/engine/compile"
+	"github.com/interposed/engine/enforcer"
+	"github.com/interposed/engine/loader"
 )
 
 //go:embed testdata/helper.c

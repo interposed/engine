@@ -4,7 +4,7 @@ import (
 	"net"
 	"testing"
 
-	"github.com/interposed/core/enforcer"
+	"github.com/interposed/engine/enforcer"
 )
 
 // validAction reports whether a is one of the three defined verdicts. Every

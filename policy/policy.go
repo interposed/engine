@@ -16,7 +16,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/interposed/core/enforcer"
+	"github.com/interposed/engine/enforcer"
 )
 
 // Action is a rule or default verdict.

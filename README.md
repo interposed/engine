@@ -1,4 +1,4 @@
-# interposed / core
+# interposed / engine
 
 A small, pluggable runtime-enforcement core for governing what a process - in
 particular an autonomous AI agent - may **exec**, **read/write**, and **connect

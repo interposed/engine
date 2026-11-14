@@ -48,8 +48,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/interposed/core/enforcer"
-	"github.com/interposed/core/seam"
+	"github.com/interposed/engine/enforcer"
+	"github.com/interposed/engine/seam"
 )
 
 // StubSentinel is the hidden first argument of the re-exec trampoline. The

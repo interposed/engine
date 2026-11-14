@@ -6,8 +6,8 @@ import (
 	"context"
 	"testing"
 
-	"github.com/interposed/core/enforcer"
-	"github.com/interposed/core/seam"
+	"github.com/interposed/engine/enforcer"
+	"github.com/interposed/engine/seam"
 )
 
 // captureSink records the events (with their disposition) it was handed.

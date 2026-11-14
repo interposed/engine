@@ -7,8 +7,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/interposed/core/enforcer"
-	"github.com/interposed/core/policy"
+	"github.com/interposed/engine/enforcer"
+	"github.com/interposed/engine/policy"
 )
 
 // TestCompileResolvesExecToInode pins A1: an exec path rule becomes an

@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/interposed/core/enforcer"
-	"github.com/interposed/core/seam"
+	"github.com/interposed/engine/enforcer"
+	"github.com/interposed/engine/seam"
 )
 
 func decide(t *testing.T, input string) enforcer.Decision {

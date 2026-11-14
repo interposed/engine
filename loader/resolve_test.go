@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/interposed/core/enforcer"
-	"github.com/interposed/core/policy"
+	"github.com/interposed/engine/enforcer"
+	"github.com/interposed/engine/policy"
 )
 
 // staticResolver answers from a fixed table so the planner never touches DNS.

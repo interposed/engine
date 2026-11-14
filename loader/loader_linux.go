@@ -34,9 +34,9 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/interposed/core/compile"
-	"github.com/interposed/core/enforcer"
-	"github.com/interposed/core/policy"
+	"github.com/interposed/engine/compile"
+	"github.com/interposed/engine/enforcer"
+	"github.com/interposed/engine/policy"
 )
 
 // Verdict bits mirror enum id_verdict in bpf/common.bpf.h.

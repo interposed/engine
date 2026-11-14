@@ -26,7 +26,7 @@ platform plugs into the same seams the open defaults do.
 
 ## How the private daemon consumes core (Workstream B4)
 
-1. The daemon imports `github.com/interposed/core` and its seam types.
+1. The daemon imports `github.com/interposed/engine` and its seam types.
 2. It provides platform implementations of the four seams:
    - `PolicySource` → the signed-roster source with revocation-aware reads
      (`ActiveRules(now)`), closing the stack's P2 finding at the boundary.

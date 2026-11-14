@@ -4,10 +4,10 @@ import (
 	"context"
 	"testing"
 
-	"github.com/interposed/core/enforcer"
-	"github.com/interposed/core/policy"
-	"github.com/interposed/core/seam"
-	"github.com/interposed/core/seam/defaults"
+	"github.com/interposed/engine/enforcer"
+	"github.com/interposed/engine/policy"
+	"github.com/interposed/engine/seam"
+	"github.com/interposed/engine/seam/defaults"
 )
 
 func base() (enforcer.Enforcer, seam.PolicySource, seam.AuditSink) {

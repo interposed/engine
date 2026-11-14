@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/interposed/core/enforcer"
+	"github.com/interposed/engine/enforcer"
 )
 
 // Regression tests for the 2026-11-12 security audit (run-1). Each pins that a

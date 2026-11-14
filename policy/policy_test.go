@@ -4,7 +4,7 @@ import (
 	"net"
 	"testing"
 
-	"github.com/interposed/core/enforcer"
+	"github.com/interposed/engine/enforcer"
 )
 
 // TestNormalizeNeverAllows pins that an empty policy fills to safe defaults, not

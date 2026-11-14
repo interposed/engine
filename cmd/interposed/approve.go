@@ -8,8 +8,8 @@ import (
 	"os"
 	"strings"
 
-	"github.com/interposed/core/enforcer"
-	"github.com/interposed/core/seam"
+	"github.com/interposed/engine/enforcer"
+	"github.com/interposed/engine/seam"
 )
 
 // promptGate is the open-core basic-approval gate: a plain allow/deny prompt on

@@ -13,9 +13,9 @@ import (
 	"os"
 	"sync"
 
-	"github.com/interposed/core/enforcer"
-	"github.com/interposed/core/policy"
-	"github.com/interposed/core/seam"
+	"github.com/interposed/engine/enforcer"
+	"github.com/interposed/engine/policy"
+	"github.com/interposed/engine/seam"
 )
 
 // FilePolicySource loads a policy from a YAML file once, at startup. It is
