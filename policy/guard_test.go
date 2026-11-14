@@ -128,3 +128,20 @@ profiles:
 		t.Errorf("profile without posture inherits %q, want enforce", got)
 	}
 }
+
+// TestEffectiveExportsTheHardening pins the exported helper the compiler and
+// run commands use: under guard a quarantine action reads as deny; every
+// other posture/action pair is unchanged.
+func TestEffectiveExportsTheHardening(t *testing.T) {
+	g := &Policy{Posture: Guard}
+	e := &Policy{Posture: Enforce}
+	if g.Effective(Quarantine) != Deny {
+		t.Error("guard must read quarantine as deny")
+	}
+	if g.Effective(Allow) != Allow || g.Effective(Deny) != Deny {
+		t.Error("guard must not touch explicit allow/deny")
+	}
+	if e.Effective(Quarantine) != Quarantine {
+		t.Error("enforce must keep quarantine")
+	}
+}

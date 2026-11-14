@@ -298,3 +298,76 @@ func TestCompileConfidentialSealsReadDenied(t *testing.T) {
 		t.Errorf("non-confidential deny file wrongly ReadDenied; got %#x", me.Verdicts[wid])
 	}
 }
+
+// TestCompileHardensQuarantineUnderGuard pins the run-5 fix for the
+// guard-vs-kernel divergence: under guard posture no rule may compile to the
+// grant-openable quarantine form - egress and file quarantines become written
+// denies, and an inode-resolved exec quarantine becomes a Denied verdict -
+// so the kernel enforces the same hard deny the hardened Decide* verdicts
+// answer, with no held state a preauth grant could open.
+func TestCompileHardensQuarantineUnderGuard(t *testing.T) {
+	dir := t.TempDir()
+	bin := dir + "/tool"
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := &policy.Policy{
+		Posture: policy.Guard,
+		Egress:  []policy.EgressRule{{Action: policy.Quarantine, Host: "staging.example.com"}},
+		File:    []policy.FileRule{{Action: policy.Quarantine, Path: "/work/held"}},
+		Exec:    []policy.ExecRule{{Action: policy.Quarantine, Path: bin}},
+	}
+	p.Normalize()
+	me, err := Compile(p, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range me.EgressRules {
+		if r.Action == policy.Quarantine {
+			t.Errorf("guard egress rule compiled as quarantine (grant-openable hold): %+v", r)
+		}
+	}
+	denySeen := false
+	for _, r := range me.EgressRules {
+		if r.Action == policy.Deny && r.Host == "staging.example.com" {
+			denySeen = true
+		}
+	}
+	if !denySeen {
+		t.Error("guard egress quarantine must compile as a written deny")
+	}
+	for _, r := range me.FileRules {
+		if r.Action == policy.Quarantine {
+			t.Errorf("guard file rule compiled as quarantine: %+v", r)
+		}
+	}
+	denied := false
+	for _, bits := range me.Verdicts {
+		if bits&Denied != 0 {
+			denied = true
+		}
+	}
+	if !denied {
+		t.Error("guard exec quarantine on a resolved inode must compile as Denied")
+	}
+
+	// Enforce posture control: the same policy keeps its holds.
+	p2 := &policy.Policy{
+		Posture: policy.Enforce,
+		Egress:  []policy.EgressRule{{Action: policy.Quarantine, Host: "staging.example.com"}},
+	}
+	p2.Normalize()
+	me2, err := Compile(p2, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	held := false
+	for _, r := range me2.EgressRules {
+		if r.Action == policy.Quarantine {
+			held = true
+		}
+	}
+	if !held {
+		t.Error("enforce posture must keep the quarantine hold form")
+	}
+}

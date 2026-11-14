@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"github.com/interposed/engine/compile"
@@ -213,16 +214,21 @@ unattended agent runs. Audit is JSON on stdout; the run log is on stderr.
 			fmt.Fprintf(os.Stderr, "interposed run: program host rules: %v\n", err)
 			return 1
 		}
+		enforcing := !(*observe || p.Posture == policy.Observe)
 		for _, r := range failed {
-			// A deny rule that could not be programmed is fail-open under
-			// default-allow: the host stays reachable by address. In enforce
-			// posture that is unacceptable, so refuse to run rather than
-			// silently drop a written deny. (Under default-deny the host is
-			// already unreachable, and an allow that failed to resolve only
-			// loses reach - both are safe to warn and continue.)
-			enforcing := !(*observe || p.Posture == policy.Observe)
-			if r.Action == policy.Deny && p.Defaults.Egress == policy.Allow && enforcing {
-				fmt.Fprintf(os.Stderr, "interposed run: egress deny host %q did not resolve and cannot be enforced under default-allow egress; refusing to run (fail-closed)\n", r.Host)
+			// A deny-or-hold rule that could not be programmed is fail-open
+			// under default-allow: the host stays reachable by address with
+			// no verdict written for it. In an enforcing posture that is
+			// unacceptable, so refuse to run rather than silently drop a
+			// written control. The predicate tests the POSTURE-HARDENED
+			// action: under guard a quarantine IS a deny, and under enforce
+			// an unprogrammable hold leaves the host open un-held - both
+			// fail open (run-5 findings: unresolved-quarantine-and-wildcard-
+			// egress-fail-open; literal-Deny-only predicate). Under
+			// default-deny the host is already unreachable, and a failed
+			// allow only loses reach - both safe to warn and continue.
+			if p.Effective(r.Action) != policy.Allow && p.Defaults.Egress == policy.Allow && enforcing {
+				fmt.Fprintf(os.Stderr, "interposed run: egress %s host %q did not resolve and cannot be enforced under default-allow egress; refusing to run (fail-closed)\n", r.Action, r.Host)
 				return 1
 			}
 			fmt.Fprintf(os.Stderr, "interposed run: warning: egress host %q did not resolve; rule not programmed\n", r.Host)
@@ -234,7 +240,7 @@ unattended agent runs. Audit is JSON on stdout; the run log is on stderr.
 		// address set to deny); it is enforced at the policy decision layer
 		// (DecideEgress/DecideURL), so say so rather than stay silent.
 		for _, r := range deferred {
-			switch r.Action {
+			switch p.Effective(r.Action) { // guard: quarantine is a written deny
 			case policy.Allow:
 				if err := ld.AllowName(r.Host); err != nil {
 					fmt.Fprintf(os.Stderr, "interposed run: warning: observer pattern %q: %v\n", r.Host, err)
@@ -255,6 +261,29 @@ unattended agent runs. Audit is JSON on stdout; the run log is on stderr.
 				// ECH/QUIC bypass it; the address floor is the backstop).
 				if err := ld.DenySNI(r.Host); err != nil {
 					fmt.Fprintf(os.Stderr, "interposed run: warning: sni deny %q: %v\n", r.Host, err)
+				}
+				// A wildcard deny still has no address floor: under
+				// default-allow egress, plain-TCP or ECH traffic to any of
+				// its addresses is unenforced, which is fail-open for a
+				// written deny. Refuse rather than run with SNI-only depth.
+				if strings.Contains(r.Host, "*") && p.Defaults.Egress == policy.Allow && enforcing {
+					fmt.Fprintf(os.Stderr, "interposed run: wildcard egress deny %q has no address floor under default-allow egress (SNI matching is best-effort only); refusing to run (fail-closed) - use default-deny egress or exact hosts\n", r.Host)
+					return 1
+				}
+			case policy.Quarantine:
+				// An enforce-posture HOLD on a wildcard has no kernel form
+				// at all (no address set to hold, and no learned-set form of
+				// a hold). Under default-allow that is a written control
+				// enforced by nothing: refuse. Under default-deny the names
+				// are unreachable anyway; say the hold is inert rather than
+				// stay silent (run-5: wildcard quarantine had no kernel
+				// form, no SNI entry, and no warning).
+				if strings.Contains(r.Host, "*") {
+					if p.Defaults.Egress == policy.Allow && enforcing {
+						fmt.Fprintf(os.Stderr, "interposed run: wildcard egress quarantine %q cannot be held under default-allow egress; refusing to run (fail-closed) - use default-deny egress or exact hosts\n", r.Host)
+						return 1
+					}
+					fmt.Fprintf(os.Stderr, "interposed run: warning: wildcard egress quarantine %q has no hold form; the names are unreachable only via the default-deny floor\n", r.Host)
 				}
 			}
 		}

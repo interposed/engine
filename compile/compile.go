@@ -108,8 +108,15 @@ func Compile(p *policy.Policy, resolve Resolver) (*MapEntries, error) {
 	}
 	// File rules pass through for the loader's path LPM; a quarantine subtree
 	// compiles as protected (deny in kernel, held fail-closed - the emitted
-	// event is what an approval plane acts on).
-	me.FileRules = append(me.FileRules, p.File...)
+	// event is what an approval plane acts on). Under GUARD posture the
+	// quarantine is hardened to a written deny first: guard promises no held
+	// state and no approval path, so nothing it programs may be openable by a
+	// preauth grant (run-5 finding: guard-quarantine-compiles-to-grant-
+	// openable-kernel-hold).
+	for _, r := range p.File {
+		r.Action = p.Effective(r.Action)
+		me.FileRules = append(me.FileRules, r)
+	}
 	// A concrete protected FILE is also sealed by inode (ID_WRITE_DENIED), so
 	// its write-protection follows the inode and cannot be shed by a hardlink
 	// into an allowed subtree or by renaming an allowed ancestor. Only a rule
@@ -156,7 +163,7 @@ func Compile(p *policy.Policy, resolve Resolver) (*MapEntries, error) {
 		default:
 			continue
 		}
-		switch r.Action {
+		switch p.Effective(r.Action) { // guard: quarantine is a written deny
 		case policy.Allow:
 			me.Verdicts[id] |= AllowExec
 		case policy.Deny:
@@ -175,11 +182,13 @@ func Compile(p *policy.Policy, resolve Resolver) (*MapEntries, error) {
 	// path-scoped allow IS programmed - as the host allow it implies, since
 	// its paths are unreachable otherwise.
 	for _, r := range p.Egress {
+		r.Action = p.Effective(r.Action) // guard: quarantine is a written deny
 		if r.Action == policy.Deny && r.Path == "" {
 			me.EgressRules = append(me.EgressRules, r)
 		}
 	}
 	for _, r := range p.Egress {
+		r.Action = p.Effective(r.Action) // guard: quarantine is a written deny
 		// A path-scoped deny or quarantine is enforced only by policy.DecideURL,
 		// which a broker/approval surface consults - the kernel never sees it.
 		// Report it instead of silently dropping it, so a runtime with no URL

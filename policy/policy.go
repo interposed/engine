@@ -303,10 +303,30 @@ func (ps Posture) validPosture() bool { return ps == Enforce || ps == Guard || p
 // (observe's allow-through is the runtime's job; the audit keeps the computed
 // verdict).
 func (p *Policy) harden(a Action, reason string) (Action, string) {
-	if p.Posture == Guard && a == Quarantine {
-		return Deny, reason + " (guard)"
+	return p.Effective(a), reason + hardenSuffix(p.Posture, a)
+}
+
+func hardenSuffix(ps Posture, a Action) string {
+	if ps == Guard && a == Quarantine {
+		return " (guard)"
 	}
-	return a, reason
+	return ""
+}
+
+// Effective is the posture-hardened reading of a rule action: under GUARD a
+// quarantine IS a deny, everywhere. Exported so the layers that read raw rule
+// actions - the compiler programming kernel verdicts, the run commands
+// deciding whether an unenforceable rule is fatal - apply the same hardening
+// the Decide* verdicts do; testing the literal action there lets a hardened
+// deny fail open or compile to a grant-openable hold (audit findings run-5
+// engine/compile:Compile:guard-quarantine-compiles-to-grant-openable-kernel-
+// hold and engine/cmd/run:unresolved-quarantine-and-wildcard-egress-fail-
+// open-under-default-allow).
+func (p *Policy) Effective(a Action) Action {
+	if p.Posture == Guard && a == Quarantine {
+		return Deny
+	}
+	return a
 }
 
 // Profile returns the named sub-policy, or the base policy when name is empty or
