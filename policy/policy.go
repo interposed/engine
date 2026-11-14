@@ -34,7 +34,8 @@ func (a Action) valid() bool { return a == Allow || a == Deny || a == Quarantine
 type Posture string
 
 const (
-	Enforce Posture = "enforce" // a policy deny blocks
+	Enforce Posture = "enforce" // a policy deny blocks; the unknown is held for approval
+	Guard   Posture = "guard"   // a policy deny blocks; a quarantine hardens to a silent deny (no approval path, nothing held)
 	Observe Posture = "observe" // a policy deny is recorded and allowed through
 )
 
@@ -291,7 +292,22 @@ func (p *Policy) Validate() error {
 	return nil
 }
 
-func (ps Posture) validPosture() bool { return ps == Enforce || ps == Observe }
+func (ps Posture) validPosture() bool { return ps == Enforce || ps == Guard || ps == Observe }
+
+// harden applies the posture to a computed verdict. Under GUARD a quarantine
+// hardens to a silent deny: guard wires no approval plane and holds nothing,
+// so returning "quarantine" (held pending resolution) would promise a ceremony
+// that will never happen. The same policy file is portable across postures -
+// its quarantine rules and defaults mean "hold and ask" under enforce and
+// "deny" under guard. Enforce and observe pass the verdict through unchanged
+// (observe's allow-through is the runtime's job; the audit keeps the computed
+// verdict).
+func (p *Policy) harden(a Action, reason string) (Action, string) {
+	if p.Posture == Guard && a == Quarantine {
+		return Deny, reason + " (guard)"
+	}
+	return a, reason
+}
 
 // Profile returns the named sub-policy, or the base policy when name is empty or
 // unknown (so a missing profile falls back to the base, never to allow).
@@ -308,7 +324,12 @@ func (p *Policy) Profile(name string) *Policy {
 // DecideExec returns the verdict for executing a binary identified by id (inode)
 // and labelled path. An inode rule wins over a path rule; an unlinked binary
 // (id.Zero) is denied unless a rule explicitly allows its path, per A1.
+// The verdict is posture-hardened (quarantine -> deny under GUARD).
 func (p *Policy) DecideExec(id enforcer.FileID, path string) (Action, string) {
+	return p.harden(p.decideExec(id, path))
+}
+
+func (p *Policy) decideExec(id enforcer.FileID, path string) (Action, string) {
 	for _, r := range p.Exec {
 		if (r.Dev != 0 || r.Ino != 0) && r.Dev == id.Dev && r.Ino == id.Ino {
 			return r.Action, "exec: inode rule"
@@ -337,7 +358,12 @@ func (p *Policy) DecideExec(id enforcer.FileID, path string) (Action, string) {
 // the kernel: a deny cannot be shadowed by anything, and a quarantine (held
 // pending approval) cannot be shadowed by an allow. A nil ip with a host
 // matches host rules only.
+// The verdict is posture-hardened (quarantine -> deny under GUARD).
 func (p *Policy) DecideEgress(ip net.IP, port int, host string) (Action, string) {
+	return p.harden(p.decideEgress(ip, port, host))
+}
+
+func (p *Policy) decideEgress(ip net.IP, port int, host string) (Action, string) {
 	for _, r := range p.Egress {
 		if r.Action == Deny && r.matches(ip, port, host) {
 			return Deny, "egress: deny rule"
@@ -393,7 +419,12 @@ func (r EgressRule) matches(ip net.IP, port int, host string) bool {
 // without another ask. A URL without a scheme is read as https. Deny rules are
 // evaluated before allow rules, mirroring DecideEgress. Dot segments in the
 // path are resolved before matching, so "/v0/../admin" is judged as "/admin".
+// The verdict is posture-hardened (quarantine -> deny under GUARD).
 func (p *Policy) DecideURL(rawurl string) (Action, string) {
+	return p.harden(p.decideURL(rawurl))
+}
+
+func (p *Policy) decideURL(rawurl string) (Action, string) {
 	host, port, upath, err := splitURL(rawurl)
 	if err != nil || host == "" {
 		// An unparseable target can't be matched against anything: fail closed.
@@ -505,6 +536,10 @@ func hostMatch(rule, host string) bool {
 // semantics, so deny /work/.git applies inside allow /work - and on equal
 // specificity a deny wins. With no match, the file-write default applies.
 func (p *Policy) DecideFileWrite(path string) (Action, string) {
+	return p.harden(p.decideFileWrite(path))
+}
+
+func (p *Policy) decideFileWrite(path string) (Action, string) {
 	// Canonicalize before subtree matching so dot segments cannot make a path
 	// sit lexically under an allowed prefix while resolving elsewhere on disk
 	// ("/work/../etc/x" is judged as "/etc/x"), mirroring splitURL's Clean.
@@ -543,6 +578,10 @@ func (p *Policy) DecideFileWrite(path string) (Action, string) {
 // seal too. Longest-match like DecideFileWrite; only a matching Confidential
 // rule denies, keeping plain deny subtrees write-only in kernel parity.
 func (p *Policy) DecideFileRead(path string) (Action, string) {
+	return p.harden(p.decideFileRead(path))
+}
+
+func (p *Policy) decideFileRead(path string) (Action, string) {
 	path = gopath.Clean(path)
 	if !strings.HasPrefix(path, "/") {
 		return Quarantine, "file: non-absolute path"

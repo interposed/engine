@@ -116,6 +116,18 @@ identity* is the platform's job, through the `IdentityResolver` seam.
   and recorded. With `--approve` on a terminal it is resolved by a **basic
   allow/deny prompt** (the open-core moat); otherwise it is **held**.
 
+**Three postures - `enforce` / `guard` / `observe`** (`posture:` in the policy;
+a profile may set its own, so one machine-level enforce file can carry an
+agent profile that runs in guard):
+
+- **enforce** - denies block; the unknown is quarantined and may be resolved by
+  approval. The default.
+- **guard** - denies block exactly as in enforce, but a quarantine hardens to a
+  **silent deny**: no hold, no prompt, no approval path (`--approve` is inert).
+  Rules without friction - the posture for unattended agent runs.
+- **observe** - every computed deny is recorded and allowed through. Nothing
+  blocks; the run only records.
+
 **Basic approval (the moat).** The one in-core way to resolve a quarantine is a
 plain yes/no on the unknown binary - a `y/n` in the CLI, a button in a UI, via
 the `ApprovalGate` seam. Allow lets the binary run (it is allowed for the rest of

@@ -66,8 +66,10 @@ policy limits can only tighten it further.
 
 Allowed binaries run; denied binaries are blocked; an unknown binary is
 quarantined (blocked, recorded, held) -- or, with --approve on a terminal,
-resolved by a basic allow/deny prompt. Audit is JSON on stdout; the run log is
-on stderr.
+resolved by a basic allow/deny prompt. In GUARD posture (posture: guard in the
+policy) denies block exactly as in enforce, but an unknown binary is denied
+silently: no hold, no prompt, no approval path -- rules without friction, for
+unattended agent runs. Audit is JSON on stdout; the run log is on stderr.
 `)
 	}
 	if err := fs.Parse(args); err != nil {
@@ -266,10 +268,12 @@ on stderr.
 	}
 
 	obs := *observe || p.Posture == policy.Observe
+	guard := !obs && p.Posture == policy.Guard
 
 	cfg := runner.Config{
 		Backend: ld,
 		Observe: obs,
+		Guard:   guard,
 		Deny:    deny,
 		Sink:    defaults.NewOCSFSink(os.Stdout),
 		Status:  os.Stderr,
@@ -281,7 +285,13 @@ on stderr.
 	// allow/deny on the terminal. Only in enforce posture (observe holds
 	// nothing) and only when stdin is a real terminal; otherwise the unknown
 	// stays quarantined (held), which is the safe non-interactive default.
-	if *approve && !obs {
+	if guard {
+		// GUARD posture wires no approval plane: an unknown binary is denied
+		// silently. --approve has nothing to prompt for.
+		if *approve && isTerminal(os.Stdin) {
+			fmt.Fprintln(os.Stderr, "interposed run: posture guard: no approval path; unknown binaries are denied, --approve is inert")
+		}
+	} else if *approve && !obs {
 		if isTerminal(os.Stdin) {
 			cfg.Gate = newPromptGate(os.Stdin, os.Stderr)
 		} else {
@@ -293,7 +303,7 @@ on stderr.
 	defer stop()
 
 	fmt.Fprintf(os.Stderr, "interposed: policy %q loaded (%d allowed + %d denied inodes, %s)\n",
-		p.Name, countBit(me.Verdicts, compile.AllowExec), len(deny), postureWord(obs))
+		p.Name, countBit(me.Verdicts, compile.AllowExec), len(deny), postureWord(obs, guard))
 
 	if *pid != 0 {
 		if err := cfg.Attach(ctx, uint32(*pid)); err != nil {
@@ -310,9 +320,12 @@ on stderr.
 	return code
 }
 
-func postureWord(observe bool) string {
-	if observe {
+func postureWord(observe, guard bool) string {
+	switch {
+	case observe:
 		return "observe"
+	case guard:
+		return "guard"
 	}
 	return "enforce"
 }

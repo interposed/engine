@@ -76,6 +76,11 @@ type Config struct {
 	// Observe runs in OBSERVE posture: every computed deny is recorded and
 	// allowed through. Nothing is held; the run only records.
 	Observe bool
+	// Guard runs in GUARD posture: denies block exactly as in enforce, but an
+	// unknown binary is denied silently instead of quarantined - no approval
+	// plane, nothing held, Gate never consulted. The frictionless way to run
+	// an agent against hard rules with no human in the loop.
+	Guard bool
 	// Deny is the set of inodes the policy denies by identity. An exec event for
 	// one of these is a policy deny, recorded as such. Everything else a watched
 	// process is seen exec'ing is, by construction, a quarantine (an allowed
@@ -395,6 +400,12 @@ func (c Config) handle(ctx context.Context, ev *enforcer.Event) {
 // retry runs) and records allow; a refusal, timeout, or error is a deny
 // (fail-closed). This is the open-core moat -- no identity, no escalation.
 func (c Config) resolveUnknown(ctx context.Context, ev *enforcer.Event) enforcer.Disposition {
+	if c.Guard {
+		// GUARD posture: the unknown is a silent deny, never a hold and never
+		// a ceremony - even when a Gate is wired, it is not consulted.
+		c.logf("deny       exec pid=%d %s (guard: unknown binary)\n", ev.PID, ev.Target)
+		return enforcer.DispDeny
+	}
 	if c.Gate == nil {
 		c.logf("quarantine exec pid=%d %s (unknown: blocked, held pending resolution)\n", ev.PID, ev.Target)
 		return enforcer.DispQuarantine

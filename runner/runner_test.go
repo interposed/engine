@@ -204,3 +204,38 @@ func dispOf(s *captureSink) enforcer.Disposition {
 	}
 	return s.evs[0].Disposition
 }
+
+// TestGuardDeniesUnknownWithoutConsultingGate pins GUARD posture: an unknown
+// binary is a silent deny - the gate is never consulted even when one is
+// wired, nothing is held, and the inode is never allowed. Rules without
+// friction: the posture for unattended agent runs.
+func TestGuardDeniesUnknownWithoutConsultingGate(t *testing.T) {
+	c, n, sink := testConfig(t, false, nil)
+	c.Guard = true
+	g := &fakeGate{decision: enforcer.DecisionAllow}
+	c.Gate = g
+	id := enforcer.FileID{Dev: 1, Ino: 23}
+	c.handle(context.Background(), execEvent(id.Dev, id.Ino, "/usr/bin/curl"))
+
+	if g.calls != 0 {
+		t.Fatalf("guard posture consulted the gate %d times, want 0 (no approval path)", g.calls)
+	}
+	if len(sink.evs) != 1 || sink.evs[0].Disposition != enforcer.DispDeny {
+		t.Fatalf("disposition = %q, want deny (guard hardens quarantine)", dispOf(sink))
+	}
+	if n.Allowed(id) {
+		t.Fatal("guard must never allow an unknown inode")
+	}
+}
+
+// TestGuardKeepsPolicyDenyAsDeny pins that guard changes nothing about an
+// explicit policy deny: still a deny, still recorded as one.
+func TestGuardKeepsPolicyDenyAsDeny(t *testing.T) {
+	id := enforcer.FileID{Dev: 1, Ino: 10}
+	c, _, sink := testConfig(t, false, map[enforcer.FileID]bool{id: true})
+	c.Guard = true
+	c.handle(context.Background(), execEvent(id.Dev, id.Ino, "/evil"))
+	if sink.evs[0].Disposition != enforcer.DispDeny {
+		t.Fatalf("disposition = %q, want deny", sink.evs[0].Disposition)
+	}
+}
