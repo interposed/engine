@@ -257,14 +257,14 @@ func TestDecideURLPathPrefixAllowsSiblings(t *testing.T) {
 	}}
 	p.Normalize()
 	cases := map[string]Action{
-		"https://hacker-news.firebaseio.com/v0/topstories.json":  Allow,
-		"https://hacker-news.firebaseio.com/v0/item/1.json":      Allow,
-		"https://hacker-news.firebaseio.com/v0/item/2.json":      Allow,
-		"hacker-news.firebaseio.com/v0/item/3.json":              Allow, // scheme-less spelling
-		"https://hacker-news.firebaseio.com/v0":                  Allow, // the prefix itself
-		"https://hacker-news.firebaseio.com/admin":               Deny,
-		"https://hacker-news.firebaseio.com/":                    Deny,
-		"https://evil.example/v0/item/1.json":                    Deny,
+		"https://hacker-news.firebaseio.com/v0/topstories.json": Allow,
+		"https://hacker-news.firebaseio.com/v0/item/1.json":     Allow,
+		"https://hacker-news.firebaseio.com/v0/item/2.json":     Allow,
+		"hacker-news.firebaseio.com/v0/item/3.json":             Allow, // scheme-less spelling
+		"https://hacker-news.firebaseio.com/v0":                 Allow, // the prefix itself
+		"https://hacker-news.firebaseio.com/admin":              Deny,
+		"https://hacker-news.firebaseio.com/":                   Deny,
+		"https://evil.example/v0/item/1.json":                   Deny,
 	}
 	for rawurl, want := range cases {
 		if a, _ := p.DecideURL(rawurl); a != want {

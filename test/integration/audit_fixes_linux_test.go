@@ -112,7 +112,14 @@ func TestFixAFUnixEgressGated(t *testing.T) {
 		t.Fatalf("listen: %v", err)
 	}
 	defer lc.Close()
-	go func() { b := make([]byte, 16); for { if _, _, e := lc.ReadFromUnix(b); e != nil { return } } }()
+	go func() {
+		b := make([]byte, 16)
+		for {
+			if _, _, e := lc.ReadFromUnix(b); e != nil {
+				return
+			}
+		}
+	}()
 	if err := E.ld.DefaultEgress(false); err != nil {
 		t.Fatalf("DefaultEgress: %v", err)
 	}

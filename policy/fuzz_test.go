@@ -17,6 +17,7 @@ func validAction(a Action) bool { return a == Allow || a == Deny || a == Quarant
 //   - A returned policy survives Normalize + Validate without panicking.
 //   - Every Decide* method returns a defined Action (never ""/garbage) and never
 //     panics -- including on adversarial paths, hosts, and addresses.
+//
 // This is the A4 fuzz coverage on the policy layer: the part that turns an
 // untrusted file into kernel map entries must never be the thing that crashes
 // the enforcer.

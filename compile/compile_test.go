@@ -215,7 +215,7 @@ func TestCompileSealsConcreteFileDenyInode(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := &policy.Policy{File: []policy.FileRule{
-		{Action: policy.Deny, Path: f},            // concrete file -> sealed
+		{Action: policy.Deny, Path: f},             // concrete file -> sealed
 		{Action: policy.Deny, Path: dir + "/sub/"}, // subtree -> path only
 	}}
 	p.Normalize()
