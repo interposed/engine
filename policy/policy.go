@@ -37,6 +37,12 @@ const (
 	Enforce Posture = "enforce" // a policy deny blocks; the unknown is held for approval
 	Guard   Posture = "guard"   // a policy deny blocks; a quarantine hardens to a silent deny (no approval path, nothing held)
 	Observe Posture = "observe" // a policy deny is recorded and allowed through
+	// AgentManaged is a meta-posture: the machine defers each decision to the
+	// acting agent's own policy. An enrolled agent with a policy is governed by
+	// it; an unenrolled or policy-less caller hits the guard floor. The decider
+	// resolves it to a concrete policy before classifying, so it never reaches
+	// the posture switch itself.
+	AgentManaged Posture = "agent-managed"
 )
 
 // Policy is a named, versioned rule set. Profiles are named sub-policies (for
@@ -292,7 +298,9 @@ func (p *Policy) Validate() error {
 	return nil
 }
 
-func (ps Posture) validPosture() bool { return ps == Enforce || ps == Guard || ps == Observe }
+func (ps Posture) validPosture() bool {
+	return ps == Enforce || ps == Guard || ps == Observe || ps == AgentManaged
+}
 
 // harden applies the posture to a computed verdict. Under GUARD a quarantine
 // hardens to a silent deny: guard wires no approval plane and holds nothing,

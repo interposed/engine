@@ -30,6 +30,17 @@ type PolicySource interface {
 	Changed() <-chan struct{}
 }
 
+// AgentPolicySource resolves the policy that governs one agent principal under
+// the agent-managed posture. It returns nil when the principal has no policy of
+// its own - unenrolled, unverified, or enrolled without a policy - and the
+// decider then applies the guard floor, so least privilege is the default and a
+// mere identity grants nothing. Returning a policy for a principal is the one
+// act that widens what that agent may do, which is why the source backing it is
+// owner-signed.
+type AgentPolicySource interface {
+	AgentPolicyFor(pr Principal) *policy.Policy
+}
+
 // AuditSink receives every observed or gated event. Implementations must be
 // safe for concurrent Emit and must not block the enforcer's hot path
 // indefinitely (buffer or drop, never deadlock). The reference sink writes OCSF

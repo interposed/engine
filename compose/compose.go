@@ -38,7 +38,8 @@ type Composition struct {
 	Audit    seam.AuditSink
 	Identity seam.IdentityResolver
 	Approval seam.ApprovalGate
-	Memory   seam.Memory // nil unless WithMemory was called
+	Memory   seam.Memory            // nil unless WithMemory was called
+	Agents   seam.AgentPolicySource // nil unless the agent-managed posture is in use
 
 	state State
 }
