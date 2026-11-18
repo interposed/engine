@@ -41,6 +41,18 @@ type AgentPolicySource interface {
 	AgentPolicyFor(pr Principal) *policy.Policy
 }
 
+// AgentChainSource is an optional extension of AgentPolicySource that exposes the
+// whole supervision chain governing a principal, most-specific first: the agent's
+// own (or nearest inherited) mandate, then each ancestor supervisor's mandate up
+// to the root. The decider composes these most-restrictively so a subagent can
+// never exceed any supervisor in its chain (enforcement-model INV-3, no-widen).
+// A source that does not implement it is treated as a single-mandate chain of
+// AgentPolicyFor(pr), preserving prior behavior.
+type AgentChainSource interface {
+	AgentPolicySource
+	AgentChain(pr Principal) []*policy.Policy
+}
+
 // AuditSink receives every observed or gated event. Implementations must be
 // safe for concurrent Emit and must not block the enforcer's hot path
 // indefinitely (buffer or drop, never deadlock). The reference sink writes OCSF

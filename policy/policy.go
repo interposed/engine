@@ -30,6 +30,52 @@ const (
 
 func (a Action) valid() bool { return a == Allow || a == Deny || a == Quarantine }
 
+// actionRank orders verdicts by how much they block: Deny (2) > Quarantine (1)
+// > Allow (0). An unknown value ranks as the most restrictive, so a malformed
+// action never widens a composition.
+func actionRank(a Action) int {
+	switch a {
+	case Allow:
+		return 0
+	case Quarantine:
+		return 1
+	default: // Deny or anything unrecognized
+		return 2
+	}
+}
+
+// ActionStricter reports whether a blocks strictly more than b. It is the
+// no-widen comparator used to compose a supervision chain: the effective verdict
+// is the strictest over the chain, so a subagent can never exceed its supervisor
+// (enforcement-model INV-3).
+func ActionStricter(a, b Action) bool { return actionRank(a) > actionRank(b) }
+
+// postureRank orders enforcement postures by how much they block: Guard (3,
+// hardens quarantine to a silent deny) > Enforce (2, blocks, holds for approval)
+// > AgentManaged (1, a meta-posture that should be resolved before here) >
+// Observe (0, allows through). Used to pick the governing posture of a chain.
+func postureRank(p Posture) int {
+	switch p {
+	case Guard:
+		return 3
+	case Enforce:
+		return 2
+	case AgentManaged:
+		return 1
+	default: // Observe or unrecognized
+		return 0
+	}
+}
+
+// StricterPosture returns whichever posture blocks more, so a Guard supervisor
+// binds a subagent whose own mandate is merely Observe (enforcement-model INV-3).
+func StricterPosture(a, b Posture) Posture {
+	if postureRank(b) > postureRank(a) {
+		return b
+	}
+	return a
+}
+
 // Posture is the enforcement posture for policy denials.
 type Posture string
 
