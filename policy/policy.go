@@ -102,6 +102,7 @@ type Policy struct {
 	Egress   []EgressRule       `yaml:"egress" json:"egress"`
 	Exec     []ExecRule         `yaml:"exec" json:"exec"`
 	File     []FileRule         `yaml:"file" json:"file"`
+	Memory   []MemoryRule       `yaml:"memory,omitempty" json:"memory,omitempty"`
 	Limits   *Limits            `yaml:"limits,omitempty" json:"limits,omitempty"`
 	Profiles map[string]*Policy `yaml:"profiles,omitempty" json:"profiles,omitempty"`
 }
@@ -158,6 +159,24 @@ type FileRule struct {
 	Action       Action `yaml:"action" json:"action"`
 	Path         string `yaml:"path" json:"path"`
 	Confidential bool   `yaml:"confidential,omitempty" json:"confidential,omitempty"`
+}
+
+// MemoryRule authorizes (or refuses) an agent's writes to a memory target: a
+// "<provider>:<namespace>" string such as "mem0:alice" or "turbopuffer:prod".
+// Target is matched exactly, or by a single trailing "*" wildcard ("mem0:*"
+// covers every namespace under the mem0 provider, "*" covers all), nothing else.
+//
+// This is the owner-signed grant that bounds which namespaces an agent may
+// mutate, and therefore which a rollback node it authors may name. It closes the
+// confused-deputy the audit flagged: an agent's rollback node carries an
+// agent-asserted Target, and the standing executor leases a provider credential
+// to reverse it; without this grant an agent could name a namespace it was never
+// authorized to write and steer the executor's privileged key at it. The grant is
+// an allow-list (no match is a deny), so an agent reaches only the namespaces the
+// owner explicitly handed it.
+type MemoryRule struct {
+	Action Action `yaml:"action" json:"action"`
+	Target string `yaml:"target" json:"target"`
 }
 
 // Limits are resource ceilings applied to the supervised process tree at spawn,
@@ -331,6 +350,23 @@ func (p *Policy) Validate() error {
 		}
 		if r.Path == "" {
 			return fmt.Errorf("file[%d]: empty path", i)
+		}
+	}
+	for i, r := range p.Memory {
+		// Only allow and deny express a namespace grant; quarantine has no meaning
+		// for an allow-list authorization and would silently refuse (DecideMemory
+		// authorizes on Allow alone), so reject it rather than let an author
+		// believe a quarantine grant permits a write.
+		if r.Action != Allow && r.Action != Deny {
+			return fmt.Errorf("memory[%d]: action must be allow or deny, got %q", i, r.Action)
+		}
+		if r.Target == "" {
+			return fmt.Errorf("memory[%d]: empty target (set a \"<provider>:<namespace>\" target or a trailing wildcard)", i)
+		}
+		// The wildcard is a single trailing "*" ("mem0:*" or "*"); an interior or
+		// repeated "*" has no defined meaning and would match less than intended.
+		if star := strings.IndexByte(r.Target, '*'); star >= 0 && star != len(r.Target)-1 {
+			return fmt.Errorf("memory[%d]: target %q: \"*\" is only valid as a trailing wildcard", i, r.Target)
 		}
 	}
 	for name, sub := range p.Profiles {
@@ -686,4 +722,58 @@ func underPath(prefix, target string) bool {
 		prefix += "/"
 	}
 	return strings.HasPrefix(target, prefix)
+}
+
+// GovernsMemory reports whether this policy declares any memory-namespace grant.
+// When it does, memory targets are authorized against it fail-closed; when it
+// does not, the policy simply does not speak to memory, and the caller treats an
+// ungranted target as unverified rather than refused. That keeps a policy written
+// before namespace grants existed behaving exactly as it did, while a policy that
+// adds even one memory rule opts that agent into enforced namespace scoping.
+func (p *Policy) GovernsMemory() bool { return p != nil && len(p.Memory) > 0 }
+
+// DecideMemory returns the verdict for an agent writing the memory target (a
+// "<provider>:<namespace>" string). The most specific (longest literal) matching
+// rule wins, a deny beats an allow of equal specificity, and with no match the
+// verdict is Deny: a namespace the owner never granted is refused, so the grant
+// is an allow-list, not a deny-list. Unlike the file and egress verdicts this is
+// a pure authorization check, independent of enforcement posture, so it is not
+// hardened - an owner's namespace grant means the same under observe as guard.
+func (p *Policy) DecideMemory(target string) (Action, string) {
+	best := -1
+	act := Deny
+	for _, r := range p.Memory {
+		lit, ok := memoryMatch(r.Target, target)
+		if !ok {
+			continue
+		}
+		if lit > best || (lit == best && r.Action == Deny) {
+			best, act = lit, r.Action
+		}
+	}
+	if best >= 0 {
+		return act, "memory: namespace grant"
+	}
+	return Deny, "memory: no grant (default deny)"
+}
+
+// memoryMatch reports whether rule matches target and, if so, the length of the
+// rule's literal (non-wildcard) part, so a more specific grant outranks a broad
+// one. "*" matches everything (literal length 0); "mem0:*" matches any target
+// beginning "mem0:" (literal length 5); otherwise an exact match is required.
+func memoryMatch(rule, target string) (int, bool) {
+	if rule == "*" {
+		return 0, true
+	}
+	if strings.HasSuffix(rule, "*") {
+		prefix := rule[:len(rule)-1]
+		if strings.HasPrefix(target, prefix) {
+			return len(prefix), true
+		}
+		return 0, false
+	}
+	if rule == target {
+		return len(rule), true
+	}
+	return 0, false
 }
