@@ -91,6 +91,24 @@ const (
 	AgentManaged Posture = "agent-managed"
 )
 
+// Scope is the enforcement LEVEL: which processes the machine plane adopts. It
+// is orthogonal to Posture (Posture says what to do with an unknown; Scope says
+// whose unknowns the machine watches at all).
+type Scope string
+
+const (
+	// ScopeMachine adopts every interactive process machine-wide, so raw shell
+	// commands are held per policy under guard/enforce. Powerful, but a
+	// default-deny mandate can lock out an operator's own session.
+	ScopeMachine Scope = "machine"
+	// ScopeAgent leaves the machine plane passive: unidentified shells run
+	// unwatched, and agents are governed through the cooperative plane only.
+	// The safe level - no lockout risk.
+	ScopeAgent Scope = "agent"
+)
+
+func (s Scope) validScope() bool { return s == ScopeMachine || s == ScopeAgent }
+
 // Policy is a named, versioned rule set. Profiles are named sub-policies (for
 // example per tier or per agent) resolved by name; a profile inherits the
 // parent's Defaults and Posture unless it sets its own.
@@ -98,6 +116,7 @@ type Policy struct {
 	Version  int                `yaml:"version" json:"version"`
 	Name     string             `yaml:"name" json:"name"`
 	Posture  Posture            `yaml:"posture" json:"posture"`
+	Scope    Scope              `yaml:"scope,omitempty" json:"scope,omitempty"`
 	Defaults Defaults           `yaml:"defaults" json:"defaults"`
 	Egress   []EgressRule       `yaml:"egress" json:"egress"`
 	Exec     []ExecRule         `yaml:"exec" json:"exec"`
@@ -217,6 +236,11 @@ func (p *Policy) Normalize() {
 	if p.Posture == "" {
 		p.Posture = Enforce
 	}
+	if p.Scope == "" {
+		// Default to machine-wide, matching the deployed daemon's prior
+		// hardcoded behavior; the operator always sends an explicit scope.
+		p.Scope = ScopeMachine
+	}
 	if p.Defaults.Exec == "" {
 		p.Defaults.Exec = Quarantine
 	}
@@ -239,6 +263,9 @@ func (p *Policy) Normalize() {
 		}
 		if sub.Posture == "" {
 			sub.Posture = p.Posture
+		}
+		if sub.Scope == "" {
+			sub.Scope = p.Scope
 		}
 		if sub.Defaults == (Defaults{}) {
 			sub.Defaults = p.Defaults
@@ -281,6 +308,9 @@ func (p *Policy) Validate() error {
 	}
 	if !p.Posture.validPosture() {
 		return fmt.Errorf("policy %q: invalid posture %q", p.Name, p.Posture)
+	}
+	if p.Scope != "" && !p.Scope.validScope() {
+		return fmt.Errorf("policy %q: invalid scope %q (want machine or agent)", p.Name, p.Scope)
 	}
 	// The fall-through defaults must each be a defined action. Normalize only
 	// fills an EMPTY default; a non-empty but invalid one (e.g. `exec: 0`) would

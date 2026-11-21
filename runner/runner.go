@@ -184,6 +184,32 @@ func (c Config) Attach(ctx context.Context, pid uint32) error {
 	return nil
 }
 
+// RunAmbient enforces the loaded policy machine-wide until ctx is cancelled.
+// Unlike Attach it watches no pid itself: an external adopter (the ambient
+// sweep + exec-feeder) calls Backend.Watch for the processes that enter scope -
+// interactive shells and their descendants under machine level, named agent
+// binaries under agent level. RunAmbient starts the enforcer and pumps the
+// event ring, so every watched process that execs an unknown binary, or whose
+// egress/file action is denied, is decided by the SAME policy path as a
+// supervised run. It blocks until ctx ends. The Backend is the shared enforcer;
+// the caller passes its Watch method to the sweep.
+func (c Config) RunAmbient(ctx context.Context) error {
+	c, err := c.withDefaults()
+	if err != nil {
+		return err
+	}
+	if err := c.Backend.SetObserveMode(c.Observe); err != nil {
+		return err
+	}
+	ch := make(chan *enforcer.Event, 256)
+	if err := c.Backend.Start(ctx, ch); err != nil {
+		return err
+	}
+	c.logf("ambient enforcement live (%s); watch set driven by the adopt sweep\n", posture(c.Observe))
+	c.pump(ctx, ch)
+	return nil
+}
+
 // descendantPIDs returns the live descendant tgids of root not already in seen,
 // walking /proc/<pid>/task/<tid>/children breadth-first and marking each in seen
 // so repeated passes do not double-count. The bool is false when the kernel does
