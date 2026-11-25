@@ -138,8 +138,22 @@ int BPF_PROG(core_file_open, struct file *file, int ret)
 		emit(tgid, EV_FILE_OPEN, id, 0, "(denied)", 8);
 		return -EPERM;
 	}
-	if (!watched_eff(tgid))
+	if (!watched_eff(tgid)) {
+		/* Learn plane: a write-open by a workload in a learn cgroup is
+		 * recorded with its path. Nothing is decided and nothing is gated;
+		 * an unresolvable path is simply not recorded. */
+		if ((BPF_CORE_READ(file, f_mode) & FMODE_WRITE) &&
+		    learn_obj_want(EV_FILE_WRITE, id)) {
+			struct file_scratch *ls = file_scratch();
+			if (ls) {
+				int ln = resolve_file_path(file, ls->p, sizeof(ls->p));
+				if (ln > 0)
+					emit_full(tgid, EV_FILE_WRITE, id, learn_wd(),
+						  ls->p, ln, 0);
+			}
+		}
 		return 0;
+	}
 
 	/* Read-confidentiality: a watched process may not open a read-sealed inode
 	 * at all - read OR write - so the secret's contents never reach the agent.

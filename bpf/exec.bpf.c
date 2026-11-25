@@ -64,8 +64,14 @@ int BPF_PROG(core_bprm_check, struct linux_binprm *bprm, int ret)
 		 * child of a watched process run. A child of an unwatched parent is a
 		 * normal process and is allowed. */
 		__u8 av = watched_eff(tgid);
-		if (!av)
-			return 0; /* genuinely unwatched tree: only deny applies */
+		if (!av) {
+			/* genuinely unwatched tree: only deny applies. Learn plane:
+			 * a workload in a learn cgroup has the exec recorded; nothing
+			 * is decided here. */
+			if (learn_obj_want(EV_EXEC, id))
+				emit_full(tgid, EV_EXEC, id, learn_wd(), buf, n, 0);
+			return 0;
+		}
 		if (bpf_map_update_elem(&watched_pids, &tgid, &av, BPF_ANY)) {
 			emit(tgid, EV_EXEC, id, 0, "(watch-full)", 12);
 			return -EPERM; /* cannot track a watched tree's child: fail closed */

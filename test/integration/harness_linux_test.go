@@ -127,7 +127,8 @@ func setup() (*env, func(), error) {
 		return nil, cleanup, err
 	}
 	go func() {
-		for range ch {
+		for ev := range ch {
+			recordEvent(ev)
 		}
 	}()
 

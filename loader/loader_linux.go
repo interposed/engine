@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -90,10 +91,31 @@ type bpfEvent struct {
 	Kind      uint32
 	Dev       uint64
 	Ino       uint64
-	WouldDeny uint8
+	CgroupID  uint64
+	UID       uint32
+	DPort     uint16
+	DFamily   uint8
+	WouldDeny uint8 // 0 denied, 1 observe would-deny, 2 learned, 3 learned in a foreign mount namespace
+	DAddr     [16]byte
 	Comm      [16]byte
 	Path      [256]byte
 }
+
+// would_deny wire values (enum in common.bpf.h).
+const (
+	wdDeny    = 0
+	wdObserve = 1
+	wdLearned = 2
+	// wdLearnedNS: learned, by a task whose mount namespace is not the host's.
+	// Its paths are relative to that namespace, not host paths.
+	wdLearnedNS = 3
+)
+
+// address families on the wire (Linux AF_INET / AF_INET6).
+const (
+	afInet  = 2
+	afInet6 = 10
+)
 
 // objectNames is the fixed load order of the embedded objects. Order does not
 // affect correctness (the shared maps are identical across objects), but a fixed
@@ -116,6 +138,12 @@ var sharedMaps = map[string]bool{
 	"preauth":          true,
 	"watch_degraded":   true,
 	"watched_task":     true,
+	"learn_mode":       true,
+	"learn_cgroups":    true,
+	"learn_seen":       true,
+	"learn_hostns":     true,
+	"learn_rate":       true,
+	"ev_dropped":       true,
 }
 
 // Loader is a live, attached BPF-LSM enforcer. It implements enforcer.Enforcer.
@@ -268,6 +296,11 @@ func (l *Loader) Start(ctx context.Context, ch chan<- *enforcer.Event) error {
 				continue
 			}
 			ev := decodeEvent(&be)
+			if ev.Dest != nil {
+				// Label the destination with the name a DNS answer gave it,
+				// when one was seen. A label only: nothing decides on it.
+				ev.Host = l.seenName(ev.CgroupID, ev.Dest.IP)
+			}
 			select {
 			case ch <- ev:
 			case <-ctx.Done():
@@ -279,16 +312,159 @@ func (l *Loader) Start(ctx context.Context, ch chan<- *enforcer.Event) error {
 }
 
 func decodeEvent(be *bpfEvent) *enforcer.Event {
-	return &enforcer.Event{
+	ev := &enforcer.Event{
 		Kind:      kindFromWire(be.Kind),
 		PID:       int(be.PID),
+		UID:       int(be.UID),
 		Process:   cstr(be.Comm[:]),
 		Target:    cstr(be.Path[:]),
 		FileID:    enforcer.FileID{Dev: be.Dev, Ino: be.Ino},
-		WouldDeny: be.WouldDeny != 0,
+		CgroupID:  be.CgroupID,
+		WouldDeny: be.WouldDeny == wdObserve,
+		Learned:   be.WouldDeny == wdLearned || be.WouldDeny == wdLearnedNS,
+		ForeignNS: be.WouldDeny == wdLearnedNS,
 		At:        time.Now(),
 		Raw:       be,
 	}
+	if d := decodeDest(be); d != nil {
+		ev.Dest = d
+		// A connect event carries no path; its target is the destination.
+		if ev.Target == "" {
+			ev.Target = net.JoinHostPort(d.IP.String(), strconv.Itoa(int(d.Port)))
+		}
+	}
+	return ev
+}
+
+// decodeDest reads the destination of a net.connect event, or nil when the
+// event carries none (a non-IP family, or a non-connect kind).
+func decodeDest(be *bpfEvent) *enforcer.Dest {
+	switch be.DFamily {
+	case afInet:
+		ip := make(net.IP, 4)
+		copy(ip, be.DAddr[:4])
+		return &enforcer.Dest{IP: ip, Port: be.DPort}
+	case afInet6:
+		ip := make(net.IP, 16)
+		copy(ip, be.DAddr[:])
+		if v4 := ip.To4(); v4 != nil {
+			ip = v4 // ::ffff:a.b.c.d reads as the v4 address
+		}
+		return &enforcer.Dest{IP: ip, Port: be.DPort}
+	}
+	return nil
+}
+
+// ---- learn plane ---------------------------------------------------------
+
+// SetLearnMode turns the kernel learn plane on or off. Learning is passive: it
+// records what unwatched workloads in the learn cgroups do and never gates
+// them. The daemon turns it on only in observe posture.
+func (l *Loader) SetLearnMode(on bool) error {
+	m := l.maps["learn_mode"]
+	if m == nil {
+		return errors.New("loader: learn_mode missing")
+	}
+	v := uint8(0)
+	if on {
+		v = 1
+	}
+	return m.Update(uint32(0), v, ebpf.UpdateAny)
+}
+
+// SetLearnCgroups replaces the set of level-2 cgroup ids the learn plane
+// records from. Ids no longer present are removed, so a unit that goes away or
+// is excluded stops being learned on the next call.
+func (l *Loader) SetLearnCgroups(ids []uint64) error {
+	m := l.maps["learn_cgroups"]
+	if m == nil {
+		return errors.New("loader: learn_cgroups missing")
+	}
+	want := make(map[uint64]bool, len(ids))
+	for _, id := range ids {
+		want[id] = true
+	}
+	var (
+		k    uint64
+		v    uint8
+		gone []uint64
+	)
+	it := m.Iterate()
+	for it.Next(&k, &v) {
+		if !want[k] {
+			gone = append(gone, k)
+		}
+	}
+	for _, g := range gone {
+		_ = m.Delete(g)
+	}
+	one := uint8(1)
+	for id := range want {
+		if err := m.Update(id, one, ebpf.UpdateAny); err != nil {
+			return fmt.Errorf("loader: learn cgroup %d: %w", id, err)
+		}
+	}
+	return nil
+}
+
+// Dropped returns how many events the kernel has lost to a full ring buffer
+// since load. A deny still held for each of them; only the record is missing.
+func (l *Loader) Dropped() uint64 {
+	m := l.maps["ev_dropped"]
+	if m == nil {
+		return 0
+	}
+	var n uint64
+	if err := m.Lookup(uint32(0), &n); err != nil {
+		return 0
+	}
+	return n
+}
+
+// SetLearnHostNS tells the kernel which mount namespace is the host's, so a
+// learned path from any other namespace (a container, a private mount tree) is
+// tagged as foreign rather than read as a host path. Called once at start with
+// the daemon's own mount namespace; until it is called every learned path is
+// treated as foreign.
+func (l *Loader) SetLearnHostNS(inum uint32) error {
+	m := l.maps["learn_hostns"]
+	if m == nil {
+		return errors.New("loader: learn_hostns missing")
+	}
+	return m.Update(uint32(0), inum, ebpf.UpdateAny)
+}
+
+// dnsSeenKey mirrors struct dns_seen_key {__u64 cgid; struct egress_key a; __u32 pad;}.
+type dnsSeenKey struct {
+	CgroupID uint64
+	A        egressKey
+	Pad      uint32
+}
+
+// seenName returns the name a DNS answer most recently gave ip WITHIN the
+// cgroup cg, or "" when none was observed there. Labels are scoped to the
+// cgroup that received the answer, so a workload can only label its own
+// connections. The kernel fills dns_seen only in observe posture or for a
+// learn-cgroup task; it is a label for the record, never a decision input.
+func (l *Loader) seenName(cg uint64, ip net.IP) string {
+	m := l.maps["dns_seen"]
+	if m == nil || ip == nil {
+		return ""
+	}
+	var k dnsSeenKey
+	k.CgroupID = cg
+	if v4 := ip.To4(); v4 != nil {
+		k.A.Family = afInet
+		copy(k.A.Addr[:], v4)
+	} else {
+		k.A.Family = afInet6
+		copy(k.A.Addr[:], ip.To16())
+	}
+	var name [128]byte
+	if err := m.Lookup(&k, &name); err != nil {
+		return ""
+	}
+	return cstr(name[:])
 }
 
 func cstr(b []byte) string {

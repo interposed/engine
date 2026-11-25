@@ -8,6 +8,7 @@ package enforcer
 
 import (
 	"context"
+	"net"
 	"time"
 )
 
@@ -87,6 +88,10 @@ const (
 	DispQuarantine Disposition = "quarantine" // not in allow or deny: blocked fail-closed, held pending resolution
 	DispObserve    Disposition = "observe"    // observe posture: computed verdict recorded, allowed through
 	DispEscalate   Disposition = "escalate"   // resolution: a quarantined item delegated to another decision-maker (never mutates policy)
+	// DispLearned marks a learn-plane event: an unwatched workload did this, the
+	// kernel computed no verdict and gated nothing. It is recorded, never
+	// resolved: no hold, no approval, no grant can come from it.
+	DispLearned Disposition = "learned"
 )
 
 // Event is one observed or gated action. It is what an AuditSink receives and
@@ -116,10 +121,35 @@ type Event struct {
 	// WouldDeny is set when the enforcer was in OBSERVE posture and this event
 	// was computed as a deny but allowed through, recorded rather than blocked.
 	WouldDeny bool
+	// Learned is set when the event came from the learn plane: an UNWATCHED
+	// workload in a learn cgroup did this. The kernel computed no verdict and
+	// gated nothing; userspace evaluates it against policy to say what enforce
+	// would have done.
+	Learned bool
+	// ForeignNS is set on a learned exec or file event whose task does not see
+	// the host's mount tree. Target is then a path inside a container or a
+	// private mount namespace and must not be read as a host path.
+	ForeignNS bool
+	// CgroupID is the level-2 ancestor cgroup id of the acting task (the
+	// systemd unit's cgroup), 0 when unknown. It is the workload identity the
+	// record resolves to a unit name.
+	CgroupID uint64
+	// Dest is the destination of a net.connect event, nil otherwise.
+	Dest *Dest
+	// Host is the name a DNS answer gave Dest.IP, when one was observed. It is a
+	// label for the record and for proposals, never a decision input.
+	Host string
 	// Raw is the backend-specific record (for example the BPF ring-buffer
 	// struct) for sinks that want the unabridged event. Never relied on by the
 	// portable path.
 	Raw any
+}
+
+// Dest is the destination of a connect: the address and port the process
+// asked for, as read in-kernel.
+type Dest struct {
+	IP   net.IP
+	Port uint16
 }
 
 // FileID is a filesystem object's stable identity: the superblock device and

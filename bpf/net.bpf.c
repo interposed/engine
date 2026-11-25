@@ -177,6 +177,28 @@ struct {
 	__type(value, struct dns_scratch);
 } dns_scratch_buf SEC(".maps");
 
+/* dns_seen: (cgroup, address) -> the name a DNS answer gave it, so userspace
+ * can label a recorded connect with the host the workload actually asked for.
+ * It is a LABEL only: nothing in the kernel decides on it, and it is filled
+ * only in observe posture or for a learn-cgroup task.
+ *
+ * The key includes the cgroup that RECEIVED the answer, and userspace looks a
+ * connect up under the cgroup that MADE it. A workload can therefore only ever
+ * label its own connections: one unit resolving a hostile name to an address
+ * another unit uses cannot relabel that other unit's traffic. The value is the
+ * dotted, lowercased, NUL-terminated question name. */
+struct dns_seen_key {
+	__u64 cgid;
+	struct egress_key a; /* port 0 */
+	__u32 pad;
+};
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 16384);
+	__type(key, struct dns_seen_key);
+	__type(value, __u8[128]);
+} dns_seen SEC(".maps");
+
 /* sni_denied_names: TLS server-name patterns a watched process may not send a
  * ClientHello for. Same reversed-name encoding as dns_allowed_names (exact
  * with terminator, wildcard with boundary dot), value 2 = deny. DENY-ONLY by
@@ -343,9 +365,38 @@ lookup:
 	return -EPERM; /* default deny */
 }
 
-/* read (family, addr, port) from a sockaddr and decide. */
-static __always_inline int gate_sockaddr(__u32 tgid, struct sockaddr *uaddr)
+/* read_dst: copy an IP sockaddr's (family, addr, port) into dst. Returns 1
+ * when uaddr was AF_INET / AF_INET6, 0 otherwise (dst left zeroed). */
+static __always_inline int read_dst(struct sockaddr *uaddr, struct ev_dst *dst)
 {
+	__builtin_memset(dst, 0, sizeof(*dst));
+	if (!uaddr)
+		return 0;
+	__u16 family = BPF_CORE_READ(uaddr, sa_family);
+	if (family == AF_INET) {
+		struct sockaddr_in *in = (struct sockaddr_in *)uaddr;
+		__u32 v4 = BPF_CORE_READ(in, sin_addr.s_addr);
+		__builtin_memcpy(dst->addr, &v4, 4);
+		dst->port = bpf_ntohs(BPF_CORE_READ(in, sin_port));
+		dst->family = AF_INET;
+		return 1;
+	}
+	if (family == AF_INET6) {
+		struct sockaddr_in6 *in6 = (struct sockaddr_in6 *)uaddr;
+		bpf_core_read(dst->addr, 16, &in6->sin6_addr);
+		dst->port = bpf_ntohs(BPF_CORE_READ(in6, sin6_port));
+		dst->family = AF_INET6;
+		return 1;
+	}
+	return 0;
+}
+
+/* read (family, addr, port) from a sockaddr and decide. dst receives the
+ * destination for the event (zeroed for a non-IP family). */
+static __always_inline int gate_sockaddr(__u32 tgid, struct sockaddr *uaddr,
+					 struct ev_dst *dst)
+{
+	__builtin_memset(dst, 0, sizeof(*dst));
 	if (!uaddr)
 		return 0;
 	__u16 family = BPF_CORE_READ(uaddr, sa_family);
@@ -355,6 +406,9 @@ static __always_inline int gate_sockaddr(__u32 tgid, struct sockaddr *uaddr)
 		__u32 v4 = BPF_CORE_READ(in, sin_addr.s_addr);
 		__builtin_memcpy(a, &v4, 4);
 		__u16 port = bpf_ntohs(BPF_CORE_READ(in, sin_port));
+		dst->family = AF_INET;
+		dst->port = port;
+		__builtin_memcpy(dst->addr, a, 16);
 		return net_verdict(tgid, AF_INET, a, port);
 	}
 	if (family == AF_INET6) {
@@ -362,6 +416,9 @@ static __always_inline int gate_sockaddr(__u32 tgid, struct sockaddr *uaddr)
 		__u8 a[16] = {};
 		bpf_core_read(a, 16, &in6->sin6_addr);
 		__u16 port = bpf_ntohs(BPF_CORE_READ(in6, sin6_port));
+		dst->family = AF_INET6;
+		dst->port = port;
+		__builtin_memcpy(dst->addr, a, 16);
 		return net_verdict(tgid, AF_INET6, a, port);
 	}
 	if (family == AF_UNIX) {
@@ -390,13 +447,20 @@ int BPF_PROG(core_connect, struct socket *sock, struct sockaddr *address, int ad
 		return lsm_ret(ret);
 	__u32 tgid = bpf_get_current_pid_tgid() >> 32;
 	__u8 w = watched_eff(tgid);
-	if (w == 0)
+	if (w == 0) {
+		/* Learn plane: an unwatched workload in a learn cgroup has its
+		 * destination recorded. Nothing is decided and nothing is gated. */
+		struct ev_dst ld;
+		if (read_dst(address, &ld))
+			learn_dst(tgid, &ld);
 		return 0;
-	int v = gate_sockaddr(tgid, address);
+	}
+	struct ev_dst dst;
+	int v = gate_sockaddr(tgid, address, &dst);
 	if (v != 0) {
 		struct file_id z = {};
 		int hard = (v == -EACCES); /* integrity floor: hard in either posture */
-		emit(tgid, EV_CONNECT, z, hard ? 0 : observe_on(), 0, 0);
+		emit_full(tgid, EV_CONNECT, z, hard ? 0 : observe_on(), 0, 0, &dst);
 		return (hard || !observe_on()) ? -EPERM : 0;
 	}
 	return 0;
@@ -462,8 +526,17 @@ int BPF_PROG(core_sendmsg, struct socket *sock, struct msghdr *msg, int size, in
 	if (ret != 0)
 		return lsm_ret(ret);
 	__u32 tgid = bpf_get_current_pid_tgid() >> 32;
-	if (watched_eff(tgid) == 0)
+	if (watched_eff(tgid) == 0) {
+		/* Learn plane: an addressed send (sendto on an unconnected socket)
+		 * is the only egress connect() did not already record. */
+		struct sockaddr *lname = BPF_CORE_READ(msg, msg_name);
+		if (lname) {
+			struct ev_dst ld;
+			if (read_dst(lname, &ld))
+				learn_dst(tgid, &ld);
+		}
 		return 0;
+	}
 	if (netlink_write_denied(sock, msg)) {
 		struct file_id z = {};
 		__u8 obs = observe_on();
@@ -472,6 +545,7 @@ int BPF_PROG(core_sendmsg, struct socket *sock, struct msghdr *msg, int size, in
 	}
 	struct sockaddr *name = BPF_CORE_READ(msg, msg_name);
 	int v;
+	struct ev_dst dst = {};
 	if (!name) {
 		/* Connected socket, no per-message destination. Do NOT assume connect
 		 * gated it: a socket connected before this process was watched (the
@@ -496,6 +570,9 @@ int BPF_PROG(core_sendmsg, struct socket *sock, struct msghdr *msg, int size, in
 				return 0; /* unconnected: nothing to judge */
 			__u8 a[16] = {};
 			__builtin_memcpy(a, &d, 4);
+			dst.family = AF_INET;
+			dst.port = port;
+			__builtin_memcpy(dst.addr, a, 16);
 			v = net_verdict(tgid, AF_INET, a, port);
 		} else if (fam == AF_INET6) {
 			__u8 a[16] = {};
@@ -504,6 +581,9 @@ int BPF_PROG(core_sendmsg, struct socket *sock, struct msghdr *msg, int size, in
 			__u64 hi = *(__u64 *)a, lo = *(__u64 *)(a + 8);
 			if (hi == 0 && lo == 0 && port == 0)
 				return 0; /* unconnected */
+			dst.family = AF_INET6;
+			dst.port = port;
+			__builtin_memcpy(dst.addr, a, 16);
 			v = net_verdict(tgid, AF_INET6, a, port);
 		} else {
 			return 0;
@@ -511,16 +591,16 @@ int BPF_PROG(core_sendmsg, struct socket *sock, struct msghdr *msg, int size, in
 		if (v != 0) {
 			struct file_id z = {};
 			int hard = (v == -EACCES);
-			emit(tgid, EV_CONNECT, z, hard ? 0 : observe_on(), 0, 0);
+			emit_full(tgid, EV_CONNECT, z, hard ? 0 : observe_on(), 0, 0, &dst);
 			return (hard || !observe_on()) ? -EPERM : 0;
 		}
 		return 0;
 	}
-	v = gate_sockaddr(tgid, name);
+	v = gate_sockaddr(tgid, name, &dst);
 	if (v != 0) {
 		struct file_id z = {};
 		int hard = (v == -EACCES); /* integrity floor: hard in either posture */
-		emit(tgid, EV_CONNECT, z, hard ? 0 : observe_on(), 0, 0);
+		emit_full(tgid, EV_CONNECT, z, hard ? 0 : observe_on(), 0, 0, &dst);
 		return (hard || !observe_on()) ? -EPERM : 0;
 	}
 	return 0;
@@ -639,7 +719,23 @@ struct dns_parse_ctx {
 	__u8 rem;      /* bytes left in the current label */
 	__u8 done;     /* question name terminated cleanly */
 	__u8 fail;     /* malformed: learn nothing */
+	__u8 learn;    /* name is allowed: answers enter the learned allow set */
+	__u8 seen;     /* record answers in dns_seen (a label, never a verdict) */
+	__u64 cgid;    /* the cgroup receiving the answer: the dns_seen scope */
 };
+
+static __always_inline void dns_seen_put(struct dns_scratch *s, __u64 cgid,
+					 __u16 family, const __u8 *a, int alen)
+{
+	struct dns_seen_key k = {};
+	k.cgid = cgid;
+	k.a.family = family;
+	if (alen == 4)
+		__builtin_memcpy(k.a.addr, a, 4);
+	else
+		__builtin_memcpy(k.a.addr, a, 16);
+	bpf_map_update_elem(&dns_seen, &k, s->tmp, BPF_ANY);
+}
 
 /* One question-section wire byte per invocation: label lengths become dots,
  * characters are lowercased into s->tmp. */
@@ -746,10 +842,17 @@ static int dns_answer_one(__u64 idx, void *ctxp)
 	__u32 ro = off;
 	asm volatile("" : "+r"(ro));
 	ro &= (DNS_SCRATCH - 1);
-	if (rtype == DNS_TYPE_A && rdlen == 4 && ro <= DNS_SCRATCH - 4)
-		dns_learn_v4(&s->b[ro]);
-	else if (rtype == DNS_TYPE_AAAA && rdlen == 16 && ro <= DNS_SCRATCH - 16)
-		dns_learn_v6(&s->b[ro]);
+	if (rtype == DNS_TYPE_A && rdlen == 4 && ro <= DNS_SCRATCH - 4) {
+		if (c->learn)
+			dns_learn_v4(&s->b[ro]);
+		if (c->seen)
+			dns_seen_put(s, c->cgid, AF_INET, &s->b[ro], 4);
+	} else if (rtype == DNS_TYPE_AAAA && rdlen == 16 && ro <= DNS_SCRATCH - 16) {
+		if (c->learn)
+			dns_learn_v6(&s->b[ro]);
+		if (c->seen)
+			dns_seen_put(s, c->cgid, AF_INET6, &s->b[ro], 16);
+	}
 	c->off = off + rdlen;
 	return 0;
 }
@@ -771,7 +874,17 @@ static __always_inline int dns_observe(struct sock *sk, struct msghdr *msg,
 	if (flags & MSG_TRUNC_FLAG)
 		return 0;
 	__u32 tgid = bpf_get_current_pid_tgid() >> 32;
-	if (watched_eff(tgid) == 0)
+	/* A watched task learns answers for ALLOWED names into the egress allow set
+	 * (the enforcement path, unchanged). Separately, in observe posture or for
+	 * a learn-cgroup task, every answer is recorded in dns_seen as a label.
+	 * A learn-cgroup task that is not watched never feeds the allow set. */
+	__u8 is_watched = watched_eff(tgid) != 0;
+	__u8 record = 0;
+	if (is_watched)
+		record = observe_on();
+	else if (learn_cg())
+		record = 1;
+	if (!is_watched && !record)
 		return 0;
 
 	/* Only datagrams from a nameserver port (see the trust note above). The
@@ -835,12 +948,27 @@ static __always_inline int dns_observe(struct sock *sk, struct msghdr *msg,
 	if (pc.fail || !pc.done || pc.m == 0 || pc.m > DNS_NAME_MAX)
 		return 0;
 
-	__builtin_memset(&s->qk, 0, sizeof(s->qk));
-	bpf_loop(128, dns_rev_byte, &pc, 0);
-	s->qk.prefixlen = (pc.m + 1) * 8;
-	__u8 *nv = bpf_map_lookup_elem(&dns_allowed_names, &s->qk);
-	if (!nv || *nv != 1)
+	if (is_watched) {
+		__builtin_memset(&s->qk, 0, sizeof(s->qk));
+		bpf_loop(128, dns_rev_byte, &pc, 0);
+		s->qk.prefixlen = (pc.m + 1) * 8;
+		__u8 *nv = bpf_map_lookup_elem(&dns_allowed_names, &s->qk);
+		if (nv && *nv == 1)
+			pc.learn = 1;
+	}
+	if (!pc.learn && !record)
 		return 0;
+	pc.seen = record;
+	if (record) {
+		/* the same cgroup id emit_full stamps on this task's events */
+		pc.cgid = bpf_get_current_ancestor_cgroup_id(LEARN_CG_LEVEL);
+		if (!pc.cgid)
+			pc.cgid = bpf_get_current_cgroup_id();
+		/* terminate the dotted name so the dns_seen value is a C string */
+		__u32 ti = pc.m;
+		asm volatile("" : "+r"(ti));
+		s->tmp[ti & 0x7f] = 0;
+	}
 
 	/* pc.off sits at the question terminator: skip it + QTYPE + QCLASS. */
 	pc.off += 5;
