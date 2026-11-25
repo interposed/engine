@@ -119,6 +119,16 @@ type Sweeper struct {
 	// key) is adopted. A stolen SSH key cannot reach this path: it needs the
 	// operator's Noise identity, not shell access.
 	Exempt func(pid int) bool
+	// AdoptSSHSessions, when set and returning true, LIFTS the SSH/login-channel
+	// exclusion so interactive SSH and local-console sessions are adopted and held
+	// by policy like any other shell - the machine plane then governs every
+	// unidentified session, not only non-login shells. The posture decides the
+	// disposition of an unknown call in those sessions (enforce holds it for
+	// approval, guard silently denies/allows). The break-glass Exempt path is still
+	// honoured, so the operator Console stays the one guaranteed un-gated way in.
+	// nil/false preserves the default (SSH/console sessions run un-gated). Named
+	// agents are held regardless, either way.
+	AdoptSSHSessions func() bool
 }
 
 // sshAncestorBasenames name the remote/interactive login channel: a shell whose
@@ -127,6 +137,12 @@ var sshAncestorBasenames = map[string]struct{}{"sshd": {}, "login": {}, "dropbea
 
 // machineWide reports whether machine-wide shell adoption is currently on.
 func (s *Sweeper) machineWide() bool { return s.MachineWide != nil && s.MachineWide() }
+
+// adoptSSHSessions reports whether the SSH/login-channel exclusion is currently
+// lifted, so interactive SSH and console sessions are adopted like any other shell.
+func (s *Sweeper) adoptSSHSessions() bool {
+	return s.AdoptSSHSessions != nil && s.AdoptSSHSessions()
+}
 
 // isShell reports whether exe's basename is an adopted interactive shell.
 func (s *Sweeper) isShell(exe string) bool {
@@ -238,13 +254,13 @@ func (s *Sweeper) AdoptPid(pid int) bool {
 	if reason == "" {
 		return false
 	}
-	// SSH is special: EXCLUDE the remote/interactive admin channel (sshd/login
-	// descendants) from shell/workload adoption so an admin's SSH session runs
-	// un-gated. Blocking SSH is done at sshd (the ssh_blocked toggle refuses the
-	// login outright), not by adopting the shell here - so when SSH is allowed the
-	// session is un-gated, and when it is blocked there is no such session to reach
-	// this path. Named agents are always held (reason "agent"), however launched.
-	if reason != "agent" && s.hasSSHChannelAncestor(pid) {
+	// SSH is special: by default EXCLUDE the remote/interactive admin channel
+	// (sshd/login descendants) from shell/workload adoption so an admin's SSH
+	// session runs un-gated. When AdoptSSHSessions is on (machine scope, "gate every
+	// session"), the exclusion is lifted and these sessions are adopted too - the
+	// break-glass Console (Exempt, checked above) remains the guaranteed un-gated way
+	// in. Named agents are always held (reason "agent"), however launched.
+	if reason != "agent" && !s.adoptSSHSessions() && s.hasSSHChannelAncestor(pid) {
 		return false
 	}
 	if err := s.Watch(uint32(pid)); err != nil {
