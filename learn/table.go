@@ -20,6 +20,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -45,10 +46,23 @@ const (
 	KindExec      = "exec"
 	KindFileWrite = "file.write"
 	KindConnect   = "net.connect"
+
+	// KindFileDelete is recorded as its own kind and folded as a file write:
+	// the policy has one file family, and a file rule governs writing,
+	// renaming and removing alike. One path is one fact whichever it was.
+	KindFileDelete = "file.delete"
+
+	// KindAccept is an inbound connection the ADR addon saw accepted. Its
+	// facts become the ingress rules of a profile.
+	KindAccept = "net.accept"
 )
 
+// maxFactPeers bounds the distinct peer addresses an inbound fact remembers.
+// It only has to tell "a handful" from "many", and find a shared range.
+const maxFactPeers = 64
+
 func learnable(kind string) bool {
-	return kind == KindExec || kind == KindFileWrite || kind == KindConnect
+	return kind == KindExec || kind == KindFileWrite || kind == KindFileDelete || kind == KindConnect || kind == KindAccept
 }
 
 // Loopback facts are keyed on the range, not on an address and port.
@@ -62,7 +76,53 @@ const (
 // names that never repeat (systemd's ".#<random>" staging files, mkstemp
 // names), so a fact per file would be one fact per write and a proposal would
 // be a list of names that will never be seen again.
-var volatileRoots = []string{"/run", "/tmp", "/var/tmp", "/var/run"}
+var volatileRoots = []string{"/run", "/tmp", "/var/tmp", "/var/run", "/var/cache"}
+
+// Fold says why a fact's object is not the exact target that was seen.
+const (
+	FoldRuntime  = "runtime"   // a file inside a subdirectory of a volatile root, folded to that subdirectory
+	FoldTempRoot = "temp-root" // a file directly in a volatile root, folded to the root; never proposed
+	FoldTempName = "temp-name" // a file whose name never repeats (temp, swap, random, hash, pid), folded to its directory
+)
+
+var (
+	reHexName  = regexp.MustCompile(`^[0-9a-fA-F]{16,}$`)
+	reUUIDName = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	reDigits   = regexp.MustCompile(`^[0-9]{3,}$`)
+	reTmpNum   = regexp.MustCompile(`\.(tmp|temp|part|partial|new|old|bak)\.?[0-9A-Za-z]*$`)
+	// A random tail after a separator: 6+ characters mixing letters and digits.
+	reRandTail = regexp.MustCompile(`[._-]([0-9A-Za-z]{6,})$`)
+	reHasDigit = regexp.MustCompile(`[0-9]`)
+	reHasAlpha = regexp.MustCompile(`[A-Za-z]`)
+)
+
+// tempName reports whether a file name looks like one that will never repeat:
+// editor and swap files, atomic-rename staging names, mkstemp-style random
+// tails, long hex digests, UUIDs and bare numbers. Conservative on purpose: a
+// versioned name such as config-2024.yaml or v2 stays exact.
+func tempName(base string) bool {
+	switch {
+	case base == "" || base == "." || base == "..":
+		return false
+	case strings.HasPrefix(base, ".#"), strings.HasSuffix(base, "~"),
+		strings.HasSuffix(base, ".swp"), strings.HasSuffix(base, ".swx"),
+		strings.HasSuffix(base, ".tmp"), strings.HasSuffix(base, ".temp"):
+		return true
+	case reHexName.MatchString(base), reUUIDName.MatchString(base), reDigits.MatchString(base):
+		return true
+	case reTmpNum.MatchString(base):
+		return true
+	}
+	if m := reRandTail.FindStringSubmatch(base); m != nil && !strings.Contains(base, ".") {
+		tail := m[1]
+		return reHasDigit.MatchString(tail) && reHasAlpha.MatchString(tail) && strings.ToLower(tail) != tail
+	}
+	// pip-req-1832 style: a numeric tail of 4+ digits after a dash or underscore.
+	if i := strings.LastIndexAny(base, "-_"); i > 0 && len(base)-i-1 >= 4 && reDigits.MatchString(base[i+1:]) && !strings.Contains(base, ".") {
+		return true
+	}
+	return false
+}
 
 // normalizeObject returns the object a record is folded under, and whether it
 // was widened to a directory.
@@ -76,6 +136,12 @@ var volatileRoots = []string{"/run", "/tmp", "/var/tmp", "/var/run"}
 // itself, which is far broader than the evidence. Nothing else is widened:
 // executables, destinations and writes anywhere else are exact.
 func normalizeObject(kind string, o observe.Object) (observe.Object, bool) {
+	obj, fold := normalizeFold(kind, o)
+	return obj, fold != ""
+}
+
+// normalizeFold is normalizeObject with the reason for any widening.
+func normalizeFold(kind string, o observe.Object) (observe.Object, string) {
 	if kind == KindConnect {
 		// Loopback is folded per address family, whatever the port. Local
 		// services talk to each other on ports that never repeat (a proxy's
@@ -83,27 +149,39 @@ func normalizeObject(kind string, o observe.Object) (observe.Object, bool) {
 		// machine is not egress off it.
 		if ip := net.ParseIP(o.IP); ip != nil && ip.IsLoopback() {
 			if ip.To4() != nil {
-				return observe.Object{IP: LoopbackV4, Proto: ProtoLoopback}, false
+				return observe.Object{IP: LoopbackV4, Proto: ProtoLoopback}, ""
 			}
-			return observe.Object{IP: LoopbackV6, Proto: ProtoLoopback}, false
+			return observe.Object{IP: LoopbackV6, Proto: ProtoLoopback}, ""
 		}
-		return o, false
+		return o, ""
 	}
 	if kind != KindFileWrite || !strings.HasPrefix(o.Path, "/") {
-		return o, false
+		return o, ""
 	}
-	p := filepath.Clean(o.Path)
+	// The kernel names an unlinked file "<path> (deleted)": judge the path it had.
+	p := filepath.Clean(strings.TrimSuffix(o.Path, " (deleted)"))
+	if p != o.Path {
+		o.Path = p
+	}
 	for _, root := range volatileRoots {
 		if !strings.HasPrefix(p, root+"/") {
 			continue
 		}
 		dir := filepath.Dir(p)
 		if dir == root {
-			return o, false
+			// Directly in the root: one fact for all of them, held back by
+			// classify (widening it to a rule would mean allowing the root).
+			return observe.Object{Path: root, NS: o.NS}, FoldTempRoot
 		}
-		return observe.Object{Path: dir}, true
+		return observe.Object{Path: dir, NS: o.NS}, FoldRuntime
 	}
-	return o, false
+	if tempName(filepath.Base(p)) && foldableTemp(p) {
+		// Folding moves the target to its directory, so it is only done when the
+		// exact file was not itself protected (a swap file of .bashrc stays
+		// exact and is judged as the login file it is).
+		return observe.Object{Path: filepath.Dir(p), NS: o.NS}, FoldTempName
+	}
+	return o, ""
 }
 
 // Fact is one distinct behaviour: a subject did a kind of thing to an object.
@@ -116,6 +194,9 @@ type Fact struct {
 	// Dir is set when Object.Path is a directory that stands for the files
 	// written inside it (a volatile runtime directory; see normalizeObject).
 	Dir bool `json:"dir,omitempty"`
+	// Fold says why the object is wider than what was seen (FoldRuntime,
+	// FoldTempRoot, FoldTempName); empty for an exact target.
+	Fold string `json:"fold,omitempty"`
 	// Count is how many records were folded. The kernel learn plane emits at
 	// most one record a minute per object, so for a learned workload this is
 	// "minutes it was seen in", not a syscall count.
@@ -124,6 +205,14 @@ type Fact struct {
 	Last    time.Time         `json:"last"`
 	ByDay   map[string]uint64 `json:"by_day"`  // UTC date -> count
 	Samples []uint64          `json:"samples"` // seq numbers of records that prove it
+	// Peers is the distinct source addresses seen for an inbound fact, up to
+	// maxFactPeers; PeersMore says the set is larger than what is kept.
+	Peers     []string `json:"peers,omitempty"`
+	PeersMore bool     `json:"peers_more,omitempty"`
+	// PeersN is the most distinct peers any one record reported. Together with
+	// the remembered set it is a lower bound on how many sources there were:
+	// it never overstates, so a port is never called public-facing on a guess.
+	PeersN int `json:"peers_n,omitempty"`
 	// Held is set, and never cleared, the first time ANY record folded into
 	// this fact names something that must never be proposed. A fact keyed on a
 	// name can be seen with many addresses; judging only the last one would
@@ -157,6 +246,31 @@ func NewTable(cap int) *Table {
 
 func dayOf(t time.Time) string { return t.UTC().Format("2006-01-02") }
 
+// FactOf returns the fact one record would fold into, built by the same code
+// Fold uses, so a single behaviour can be judged on its own. ok is false when
+// the record is not something the learn loop folds.
+func FactOf(r *observe.Record) (Fact, bool) {
+	t := NewTable(1)
+	t.Fold(r)
+	for _, f := range t.facts {
+		return *f, true
+	}
+	return Fact{}, false
+}
+
+// NetFacing reports whether the subject has been seen accepting a connection
+// from somewhere other than this machine.
+func (t *Table) NetFacing(subject string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, f := range t.facts {
+		if f.Subject == subject && f.Kind == KindAccept && f.Object.Src != "" && f.Object.Src != "loopback" {
+			return true
+		}
+	}
+	return false
+}
+
 // Fold adds one record. Only a record that falls OUTSIDE the policy is a fact:
 // its Would is deny or quarantine. A record the policy already covers (Would
 // allow, or unset) says nothing the learn loop needs. A gap record adds to the
@@ -179,10 +293,18 @@ func (t *Table) Fold(r *observe.Record) {
 	// Only what was OBSERVED is evidence for a profile: a learned record, or a
 	// watched process's would-deny in observe posture. A real deny or a hold
 	// from guard or enforce is the policy working, not a behaviour to allow.
-	if r.Verdict != observe.VerdictLearned && r.Verdict != observe.VerdictObserve {
+	// An inbound connection is reported by the ADR addon, which decides
+	// nothing: its records are "seen".
+	if r.Verdict != observe.VerdictLearned && r.Verdict != observe.VerdictObserve &&
+		!(r.Kind == KindAccept && r.Verdict == observe.VerdictSeen) {
 		return
 	}
-	obj, isDir := normalizeObject(r.Kind, r.Object)
+	kind := r.Kind
+	if kind == KindFileDelete {
+		kind = KindFileWrite
+	}
+	obj, fold := normalizeFold(kind, r.Object)
+	isDir := fold != ""
 	okey := obj.Key()
 	if okey == "" {
 		return
@@ -193,7 +315,7 @@ func (t *Table) Fold(r *observe.Record) {
 	if r.At.After(t.to) {
 		t.to = r.At
 	}
-	key := r.Subject.Key() + "|" + r.Kind + "|" + okey
+	key := r.Subject.Key() + "|" + kind + "|" + okey
 	f := t.facts[key]
 	if f == nil {
 		if len(t.facts) >= t.cap {
@@ -204,17 +326,44 @@ func (t *Table) Fold(r *observe.Record) {
 			Key:     key,
 			Subject: r.Subject.Key(),
 			Stable:  r.Subject.Stable(),
-			Kind:    r.Kind,
+			Kind:    kind,
 			Dir:     isDir,
+			Fold:    fold,
 			First:   r.At,
 			ByDay:   map[string]uint64{},
 		}
 		t.facts[key] = f
 	}
 	t.records++
+	if kind == KindAccept && r.Count > 1 {
+		f.Count += r.Count - 1 // an accept record already aggregates r.Count connections
+	}
 	f.Count++
 	f.Object = obj
-	if f.Held == "" && r.Kind == KindConnect {
+	if kind == KindAccept {
+		f.Object.Peers = nil // the fact keeps its own distinct set, below
+		f.Object.PeersN = 0
+		if r.Object.PeersN > f.PeersN {
+			f.PeersN = r.Object.PeersN
+		}
+		for _, p := range r.Object.Peers {
+			if len(f.Peers) >= maxFactPeers {
+				f.PeersMore = true
+				break
+			}
+			seen := false
+			for _, q := range f.Peers {
+				if q == p {
+					seen = true
+					break
+				}
+			}
+			if !seen {
+				f.Peers = append(f.Peers, p)
+			}
+		}
+	}
+	if f.Held == "" && kind == KindConnect {
 		f.Held = neverProposeEgress(net.ParseIP(r.Object.IP))
 	}
 	if r.At.Before(f.First) {
@@ -224,6 +373,9 @@ func (t *Table) Fold(r *observe.Record) {
 		f.Last = r.At
 	}
 	f.ByDay[dayOf(r.At)]++
+	if kind == KindAccept && r.Count > 1 {
+		f.ByDay[dayOf(r.At)] += r.Count - 1 // the day counts connections, as Count does
+	}
 	if len(f.ByDay) > maxDays {
 		trimDays(f.ByDay)
 	}
@@ -373,4 +525,63 @@ func SubjectKind(subject string) (kind, name string) {
 		return subject[:i], subject[i+1:]
 	}
 	return "", subject
+}
+
+// foldableTemp reports whether a temp-looking file may be folded into its
+// directory: never when the exact file, or the file it is a temp copy of, is
+// protected, and never into a home directory itself (that would widen a swap
+// file into every file at the top of the home).
+func foldableTemp(p string) bool {
+	dir := filepath.Dir(p)
+	if dir == "/" || dir == "/root" || (strings.HasPrefix(dir, "/home/") && !strings.Contains(dir[len("/home/"):], "/")) {
+		return false
+	}
+	if neverProposeWrite(p, "") != "" {
+		return false
+	}
+	orig := filepath.Join(dir, tempOriginal(filepath.Base(p)))
+	return neverProposeWrite(orig, "") == ""
+}
+
+// tempOriginal strips the usual temp, swap and staging affixes from a name, to
+// find the file it stands for (".bashrc.swp" -> ".bashrc", "keys.tmp.12" -> "keys").
+func tempOriginal(base string) string {
+	b := strings.TrimPrefix(base, ".#")
+	b = strings.TrimSuffix(b, "~")
+	for _, suf := range []string{".swp", ".swx"} {
+		if strings.HasSuffix(b, suf) {
+			b = strings.TrimSuffix(b, suf)
+			// vim writes ".name.swp" for "name"; keep a dotfile's own dot.
+			if strings.HasPrefix(b, ".") && !loginFiles[b] {
+				b = strings.TrimPrefix(b, ".")
+			}
+		}
+	}
+	if loc := reTmpNum.FindStringIndex(b); loc != nil {
+		b = b[:loc[0]]
+	}
+	return b
+}
+
+// FoldWritePath applies the fact table's write-path folding to one path, for
+// callers that fold paths outside a Table (a per-run footprint). It returns the
+// path to use and why it was widened ("" for an exact path).
+func FoldWritePath(p string) (folded, fold string) {
+	obj, f := normalizeFold(KindFileWrite, observe.Object{Path: p})
+	return obj.Path, f
+}
+
+// PseudoWritePath reports a write target that is never worth a rule: not an
+// absolute path (an anon inode, a pipe), or under /proc, /sys or /dev.
+func PseudoWritePath(p string) bool {
+	if !strings.HasPrefix(p, "/") {
+		return true
+	}
+	p = filepath.Clean(p)
+	for _, root := range pseudoFS {
+		if under(root, p) {
+			return true
+		}
+	}
+	return false
 }

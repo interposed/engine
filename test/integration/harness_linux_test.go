@@ -161,8 +161,14 @@ func mustPort(s string) int {
 // helper's exit code. Exit 42 = the action was blocked by enforcement.
 func (e *env) gated(t *testing.T, prep func(pid uint32), args ...string) int {
 	t.Helper()
+	return e.gatedFiles(t, prep, nil, args...)
+}
+
+// gatedFiles is gated with extra files the helper inherits as fd 3, 4, ...
+func (e *env) gatedFiles(t *testing.T, prep func(pid uint32), extra []*os.File, args ...string) int {
+	t.Helper()
 	full := append([]string{e.helper}, args...)
-	attr := &os.ProcAttr{Files: []*os.File{os.Stdin, os.Stdout, os.Stderr}}
+	attr := &os.ProcAttr{Files: append([]*os.File{os.Stdin, os.Stdout, os.Stderr}, extra...)}
 	proc, err := os.StartProcess(e.helper, full, attr)
 	if err != nil {
 		t.Fatalf("start helper: %v", err)

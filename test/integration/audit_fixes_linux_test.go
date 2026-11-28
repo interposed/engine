@@ -264,10 +264,14 @@ func TestFixRtnetlinkWriteDeniedReadAllowed(t *testing.T) {
 	}
 }
 
-// Finding (run-1 needs_validation): the DNS observer trusted the recvmsg return
-// length; under MSG_TRUNC that exceeds the bytes copied, letting a watched
-// process pre-fill the tail and self-inject a forged answer. Fixed: a truncated
-// receive is not parsed, so nothing is learned and the connect stays blocked.
+// Finding (run-1 needs_validation, widened by run-2
+// dns-observer-parses-mutable-user-buffer): the observer read the answer back
+// out of the RECEIVER's buffer, so a process could put a forged answer there -
+// by pre-filling the tail of a MSG_TRUNC receive, or from a second thread after
+// the copy - and have it learned. Fixed structurally: the observer parses the
+// kernel's copy of the datagram, which the process cannot write. Here the wire
+// datagram is a bare header with no answer, the receiver's buffer holds a
+// complete forged answer for an ALLOWED name, and nothing is learned.
 func TestFixDNSMsgTruncNoLearn(t *testing.T) {
 	if err := E.ld.DefaultEgress(false); err != nil {
 		t.Fatalf("DefaultEgress(false): %v", err)
@@ -281,9 +285,12 @@ func TestFixDNSMsgTruncNoLearn(t *testing.T) {
 	defer func() { _ = E.ld.DisallowName("api.hn.test") }()
 	defer func() { _ = E.ld.ForgetIP(net.ParseIP("127.0.0.1")) }()
 
-	// A well-formed response for the allowed name resolving to the allowed IP.
-	resp := dnsResponse("api.hn.test", net.ParseIP("127.0.0.1"))
-	portfile := filepath.Join(E.tmp, "dnstrunc-"+t.Name())
+	// On the wire: the header of an answer (QR, 1 question, 1 answer) and then
+	// zeroes, the same length as a real answer would be. No name, no address.
+	forged := dnsResponse("api.hn.test", net.ParseIP("127.0.0.1"))
+	wire := make([]byte, len(forged))
+	copy(wire, forged[:12])
+	portfile := filepath.Join(E.tmp, "dnsforge-"+t.Name())
 	os.Remove(portfile)
 	got := E.gated(t, func(pid uint32) {
 		E.watch(pid)
@@ -294,18 +301,15 @@ func TestFixDNSMsgTruncNoLearn(t *testing.T) {
 		}
 		var p int
 		fmt.Sscanf(string(data), "%d", &p)
-		if _, err := rs.WriteTo(resp, &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: p}); err != nil {
+		if _, err := rs.WriteTo(wire, &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: p}); err != nil {
 			t.Errorf("send response: %v", err)
 		}
-	}, "dns-connect-trunc", portfile, E.allowedIP, E.aport())
+	}, "dns-connect-forge", portfile, E.allowedIP, E.aport(), "api.hn.test")
 	if got == exitInconclusive {
 		t.Skip("helper never received the datagram")
 	}
-	// The receive was MSG_TRUNC, so the observer must have learned nothing:
-	// the connect to the (otherwise allowed) address stays blocked under
-	// default-deny.
 	if got != exitBlocked {
-		t.Errorf("connect after a MSG_TRUNC receive = exit %d, want blocked (truncated receive must not be learned)", got)
+		t.Fatalf("an answer forged in the receiver's own buffer was learned: exit %d, want %d", got, exitBlocked)
 	}
 }
 
@@ -571,9 +575,10 @@ func TestFixPreauthDroppedWhenInodeFreed(t *testing.T) {
 	if n, err := E.ld.PreAuthCountForInode(vid); err != nil || n != 0 {
 		t.Errorf("grant for victim after unlink = %d (err %v), want 0 (freeing the inode must drop its grant)", n, err)
 	}
-	// Control: the unrelated grant for a different inode is untouched.
-	if n, err := E.ld.PreAuthCountForInode(kid); err != nil || n != 1 {
-		t.Errorf("grant for the unrelated inode after unlink = %d (err %v), want 1 (only the freed inode's grants drop)", n, err)
+	// Control: the unrelated grant for a different inode is untouched. An exec
+	// approval is two entries on its inode (exec, plus the open it carries).
+	if n, err := E.ld.PreAuthCountForInode(kid); err != nil || n != 2 {
+		t.Errorf("grants for the unrelated inode after unlink = %d (err %v), want 2 (only the freed inode's grants drop)", n, err)
 	}
 }
 
@@ -864,5 +869,36 @@ func TestFixConfidentialReadDenied(t *testing.T) {
 	}
 	if got := E.gated(t, sealRead, "holdmmapread", secret); got != exitBlocked {
 		t.Errorf("mmap read through a pre-seal fd of a confidential file = exit %d, want blocked", got)
+	}
+}
+
+// Audit run-1, engine/bpf-common/iowq-worker-unmarked: an io_uring request
+// punted to an io-wq WORKER thread runs in a task the kernel created for the
+// process. If creating that worker did not pass sched_process_fork, a process
+// covered only by its task-local mark would have an unmarked worker, and its
+// async connects and opens would run ungated. Drive both from a
+// task-storage-only child (tsEscape evicts the child from the fast-path map).
+// Controls: the same async ops from a process WITH a map entry are blocked,
+// which proves the op really runs and is gated when the worker is covered.
+func TestFixTaskStorageGatesIOUringAsyncWorker(t *testing.T) {
+	f := E.dataFile(t, "iowq-async-write.txt", "x")
+	c1 := E.gated(t, E.watch, "iouring-connect-async", E.deniedIP, E.dport())
+	if c1 == exitInconclusive {
+		t.Skip("io_uring is not available here")
+	}
+	if c1 != exitBlocked {
+		t.Fatalf("control: async connect to a denied host from a map-covered process = exit %d, want %d", c1, exitBlocked)
+	}
+	if got := E.gated(t, E.watch, "iouring-openw-async", f); got != exitBlocked {
+		t.Fatalf("control: async write-open from a map-covered process = exit %d, want %d", got, exitBlocked)
+	}
+	if got := E.tsEscape(t, "connect", E.deniedIP, E.dport()); got != exitBlocked {
+		t.Fatalf("control: task-storage-only sync connect = exit %d, want %d", got, exitBlocked)
+	}
+	if got := E.tsEscape(t, "iouring-connect-async", E.deniedIP, E.dport()); got != exitBlocked {
+		t.Errorf("task-storage-only process, async connect on an io-wq worker = exit %d, want %d (the worker carries no mark)", got, exitBlocked)
+	}
+	if got := E.tsEscape(t, "iouring-openw-async", f); got != exitBlocked {
+		t.Errorf("task-storage-only process, async write-open on an io-wq worker = exit %d, want %d (the worker carries no mark)", got, exitBlocked)
 	}
 }

@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	gopath "path"
 	"strings"
 
 	"github.com/interposed/engine/enforcer"
+	"github.com/interposed/engine/ingress"
 	"github.com/interposed/engine/policy"
 )
 
@@ -71,6 +73,9 @@ func Merge(currentYAML []byte, p *Proposal, ruleIDs []string, o Options) (merged
 			if r.Exec.Action != policy.Allow || len(r.Exec.Path) == 0 || r.Exec.Path[0] != '/' {
 				return nil, 0, fmt.Errorf("learn: rule %q is not a plain exec allow", id)
 			}
+			if e := pol.NeverProposePath(gopath.Clean(r.Exec.Path)); e != "" {
+				return nil, 0, fmt.Errorf("learn: rule %q: %s", id, reasonOwnerList(e))
+			}
 			if act, _ := pol.DecideExec(enforcerIDNone, r.Exec.Path); act == policy.Allow {
 				continue
 			}
@@ -83,6 +88,9 @@ func Merge(currentYAML []byte, p *Proposal, ruleIDs []string, o Options) (merged
 			if why := neverProposeWrite(gopath.Clean(r.File.Path), o.StateDir); why != "" {
 				return nil, 0, fmt.Errorf("learn: rule %q: %s", id, why)
 			}
+			if e := pol.NeverProposePath(gopath.Clean(r.File.Path)); e != "" {
+				return nil, 0, fmt.Errorf("learn: rule %q: %s", id, reasonOwnerList(e))
+			}
 			if act, _ := pol.DecideFileWrite(r.File.Path); act == policy.Allow {
 				continue
 			}
@@ -90,8 +98,8 @@ func Merge(currentYAML []byte, p *Proposal, ruleIDs []string, o Options) (merged
 			added++
 		case r.Egress != nil:
 			// The synthesizer only ever proposes an exact host (a name or one
-			// address) on one port. Anything else - a CIDR, a wildcard, a
-			// path, any port - did not come from it and is refused.
+			// address), with no port or one port. Anything else - a CIDR, a
+			// wildcard, a path - did not come from it and is refused.
 			e := r.Egress
 			if e.Action == policy.Allow && e.Host == "" && e.Path == "" && e.Port == 0 &&
 				(e.CIDR == LoopbackV4 || e.CIDR == LoopbackV6) {
@@ -107,11 +115,14 @@ func Merge(currentYAML []byte, p *Proposal, ruleIDs []string, o Options) (merged
 				continue
 			}
 			if e.Action != policy.Allow || e.Host == "" || e.CIDR != "" || e.Path != "" ||
-				e.Port <= 0 || strings.ContainsAny(e.Host, "*/ ") {
-				return nil, 0, fmt.Errorf("learn: rule %q is not a plain egress allow of one host and port", id)
+				e.Port < 0 || strings.ContainsAny(e.Host, "*/ ") {
+				return nil, 0, fmt.Errorf("learn: rule %q is not a plain egress allow of one host", id)
 			}
 			if why := neverProposeEgress(net.ParseIP(e.Host)); why != "" {
 				return nil, 0, fmt.Errorf("learn: rule %q: %s", id, why)
+			}
+			if own := pol.NeverProposeDest(net.ParseIP(e.Host), e.Host); own != "" {
+				return nil, 0, fmt.Errorf("learn: rule %q: %s", id, reasonOwnerList(own))
 			}
 			if act, why := DecideEgress(pol, net.ParseIP(e.Host), e.Port, e.Host); act == policy.Allow {
 				continue
@@ -120,8 +131,47 @@ func Merge(currentYAML []byte, p *Proposal, ruleIDs []string, o Options) (merged
 			}
 			pol.Egress = append(pol.Egress, policy.EgressRule{Action: policy.Allow, Host: e.Host, Port: e.Port})
 			added++
+		case r.Ingress != nil:
+			// The synthesizer only ever proposes an allow of one port, from
+			// anywhere, from a non-public class, or from a private /16.
+			in := *r.Ingress
+			if err := in.Validate(); err != nil {
+				return nil, 0, fmt.Errorf("learn: rule %q: %v", id, err)
+			}
+			if in.Action != ingress.Allow || in.Port <= 0 || in.From == ingress.FromPublic || in.From == ingress.FromLoopback {
+				return nil, 0, fmt.Errorf("learn: rule %q is not a plain ingress allow of one port", id)
+			}
+			if p, err := netip.ParsePrefix(in.From); err == nil {
+				if ingress.Class(p.Addr()) == ingress.FromPublic || p.Bits() < 16 {
+					return nil, 0, fmt.Errorf("learn: rule %q: a learned ingress range must be private and no wider than a /16", id)
+				}
+			}
+			dup := false
+			for _, have := range pol.Ingress {
+				if have == in {
+					dup = true
+					break
+				}
+			}
+			if dup {
+				continue
+			}
+			pol.Ingress = append(pol.Ingress, in)
+			added++
 		default:
 			return nil, 0, fmt.Errorf("learn: rule %q has no body", id)
+		}
+	}
+	// A policy that carries learned rules is a learned profile: from the
+	// moment the owner signs it, anything outside it is flagged. The marker is
+	// part of what is signed.
+	if len(ruleIDs) > 0 {
+		if pol.Learn == nil {
+			pol.Learn = &policy.Learn{}
+		}
+		pol.Learn.Profile = p.ID
+		if pol.Learn.Profile == "" {
+			pol.Learn.Profile = "learned"
 		}
 	}
 	pol.Posture = posture

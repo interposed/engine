@@ -4,6 +4,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -329,5 +330,82 @@ func TestForeignNamespacePathsHaveTheirOwnKey(t *testing.T) {
 	ctr := Object{Path: "/srv/data", NS: NSForeign}
 	if host.Key() == ctr.Key() {
 		t.Fatal("a container-relative path must never share a fact key with the host path of the same name")
+	}
+}
+
+func TestLastOriginRecoversTheCursorFromTheChain(t *testing.T) {
+	dir := t.TempDir()
+	// Small files, so the records spread over several of them.
+	w, err := OpenWriter(dir, Options{MaxBytes: 600, Keep: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	put := func(origin string) {
+		r := &Record{At: time.Now(), Source: SourceADR, Kind: KindAccept, Verdict: VerdictSeen, Origin: origin}
+		if err := w.Append(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, found, err := LastOrigin(dir, "adr:aaa#", 0); err != nil || found {
+		t.Fatalf("an empty log has no origin: found=%v err=%v", found, err)
+	}
+	for i := 1; i <= 12; i++ {
+		put("adr:aaa#" + strconv.Itoa(i))
+		put("") // the daemon's own records carry no origin
+	}
+	put("adr:bbb#900") // another instance, later in the log
+	put("adr:aaa1#77") // an instance whose id merely starts the same
+	_ = w.Close()
+
+	seq, found, err := LastOrigin(dir, "adr:aaa#", 0)
+	if err != nil || !found || seq != 12 {
+		t.Fatalf("LastOrigin(aaa) = %d found=%v err=%v, want 12", seq, found, err)
+	}
+	if seq, found, _ := LastOrigin(dir, "adr:bbb#", 0); !found || seq != 900 {
+		t.Fatalf("LastOrigin(bbb) = %d found=%v, want 900", seq, found)
+	}
+	if _, found, _ := LastOrigin(dir, "adr:zzz#", 0); found {
+		t.Fatal("an instance that never streamed has no origin")
+	}
+	// Bounded to the newest file: instance aaa's last records are further
+	// back than that, so they are not found and nothing older is read.
+	if _, found, _ := LastOrigin(dir, "adr:aaa#", 1); found {
+		t.Fatal("a bounded search must not reach past the files it was allowed")
+	}
+	if seq, found, _ := LastOrigin(dir, "adr:aaa1#", 1); !found || seq != 77 {
+		t.Fatalf("the newest file holds aaa1#77: got %d found=%v", seq, found)
+	}
+}
+
+func TestLoginSlicesAreLearnedOnlyWhenSessionsAreAskedFor(t *testing.T) {
+	root := t.TempDir()
+	_ = os.WriteFile(filepath.Join(root, "cgroup.controllers"), nil, 0o644)
+	mkUnit(t, root, "system.slice", "app.service")
+	mkUnit(t, root, "system.slice", "ssh.service")
+	mkUnit(t, root, "user.slice", "user-0.slice")
+	mkUnit(t, root, "user.slice", "user-1000.slice")
+	mkUnit(t, root, "user.slice", "user-runtime-dir@0.service")
+	mkUnit(t, root, "system.slice", "user-9.slice") // the name alone is not enough
+	units, _ := ScanUnits(root)
+	names := func(idx UnitIndex, ids []uint64) map[string]bool {
+		m := map[string]bool{}
+		for _, id := range ids {
+			m[idx[id]] = true
+		}
+		return m
+	}
+	idx, ids := IndexUnits(units, nil)
+	if got := names(idx, ids); len(got) != 1 || !got["app.service"] {
+		t.Fatalf("default index must leave sessions out: %v", got)
+	}
+	idx, ids = IndexUnitsWithSessions(units, map[string]bool{"user-1000.slice": true})
+	got := names(idx, ids)
+	if len(got) != 2 || !got["app.service"] || !got["user-0.slice"] {
+		t.Fatalf("want app.service and user-0.slice (user-1000 excluded, ssh.service never): %v", got)
+	}
+	for _, n := range []string{"user-.slice", "user-x.slice", "user-0.scope", "system.slice"} {
+		if IsSessionUnit(n) {
+			t.Fatalf("%q is not a login slice", n)
+		}
 	}
 }

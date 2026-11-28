@@ -11,12 +11,14 @@ package policy
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	gopath "path"
 	"strconv"
 	"strings"
 
 	"github.com/interposed/engine/enforcer"
+	"github.com/interposed/engine/ingress"
 )
 
 // Action is a rule or default verdict.
@@ -113,17 +115,129 @@ func (s Scope) validScope() bool { return s == ScopeMachine || s == ScopeAgent }
 // example per tier or per agent) resolved by name; a profile inherits the
 // parent's Defaults and Posture unless it sets its own.
 type Policy struct {
-	Version  int                `yaml:"version" json:"version"`
-	Name     string             `yaml:"name" json:"name"`
-	Posture  Posture            `yaml:"posture" json:"posture"`
-	Scope    Scope              `yaml:"scope,omitempty" json:"scope,omitempty"`
-	Defaults Defaults           `yaml:"defaults" json:"defaults"`
-	Egress   []EgressRule       `yaml:"egress" json:"egress"`
-	Exec     []ExecRule         `yaml:"exec" json:"exec"`
-	File     []FileRule         `yaml:"file" json:"file"`
+	Version  int          `yaml:"version" json:"version"`
+	Name     string       `yaml:"name" json:"name"`
+	Posture  Posture      `yaml:"posture" json:"posture"`
+	Scope    Scope        `yaml:"scope,omitempty" json:"scope,omitempty"`
+	Defaults Defaults     `yaml:"defaults" json:"defaults"`
+	Egress   []EgressRule `yaml:"egress" json:"egress"`
+	Exec     []ExecRule   `yaml:"exec" json:"exec"`
+	File     []FileRule   `yaml:"file" json:"file"`
+	// Ingress is the inbound family: who may connect to which local port. It
+	// is DETECT-ONLY in this version. Nothing here blocks a connection; it is
+	// the baseline the ADR addon flags departures from.
+	Ingress  []IngressRule      `yaml:"ingress,omitempty" json:"ingress,omitempty"`
 	Memory   []MemoryRule       `yaml:"memory,omitempty" json:"memory,omitempty"`
 	Limits   *Limits            `yaml:"limits,omitempty" json:"limits,omitempty"`
+	Learn    *Learn             `yaml:"learn,omitempty" json:"learn,omitempty"`
 	Profiles map[string]*Policy `yaml:"profiles,omitempty" json:"profiles,omitempty"`
+}
+
+// Learn is what the owner tells the learn loop. It changes no verdict: it only
+// narrows what the synthesizer may suggest.
+type Learn struct {
+	NeverPropose *NeverPropose `yaml:"never_propose,omitempty" json:"never_propose,omitempty"`
+	// Profile marks this policy as a learned profile: the owner applied rules
+	// built from what the node was seen doing, and wants anything outside
+	// them flagged. It holds the id of the proposal the rules came from (or
+	// any label, for a profile written by hand). Empty means no baseline, and
+	// nothing is flagged as outside one.
+	Profile string `yaml:"profile,omitempty" json:"profile,omitempty"`
+}
+
+// HasProfile reports whether the owner marked this policy as a baseline.
+func (p *Policy) HasProfile() bool { return p != nil && p.Learn != nil && p.Learn.Profile != "" }
+
+// NeverPropose is the owner's own list of things that must never turn into a
+// suggested rule, on top of the built-in list (system trees, credential
+// directories, the metadata address). Something on it that a service does is
+// still recorded and shown as held back; allowing it is a rule written by hand.
+//
+// Paths cover both running a program and writing a file at or under the path.
+// Hosts are a DNS name, exact or with a leading "*." wildcard. CIDRs are
+// address ranges.
+type NeverPropose struct {
+	Paths []string `yaml:"paths,omitempty" json:"paths,omitempty"`
+	Hosts []string `yaml:"hosts,omitempty" json:"hosts,omitempty"`
+	CIDRs []string `yaml:"cidrs,omitempty" json:"cidrs,omitempty"`
+}
+
+// maxNeverPropose bounds each list, so a policy cannot make every proposal an
+// expensive scan.
+const maxNeverPropose = 256
+
+func (n *NeverPropose) validate(name string) error {
+	if n == nil {
+		return nil
+	}
+	if len(n.Paths) > maxNeverPropose || len(n.Hosts) > maxNeverPropose || len(n.CIDRs) > maxNeverPropose {
+		return fmt.Errorf("policy %q: learn.never_propose: at most %d entries per list", name, maxNeverPropose)
+	}
+	for _, p := range n.Paths {
+		if !strings.HasPrefix(p, "/") || strings.ContainsAny(p, "*?\x00") {
+			return fmt.Errorf("policy %q: learn.never_propose path %q must be an absolute path with no wildcard", name, p)
+		}
+	}
+	for _, h := range n.Hosts {
+		t := strings.TrimPrefix(h, "*.")
+		if t == "" || strings.ContainsAny(t, "*/ :") {
+			return fmt.Errorf("policy %q: learn.never_propose host %q must be a name, or *.name", name, h)
+		}
+	}
+	for _, c := range n.CIDRs {
+		if _, _, err := net.ParseCIDR(c); err != nil {
+			return fmt.Errorf("policy %q: learn.never_propose cidr %q: %v", name, c, err)
+		}
+	}
+	return nil
+}
+
+// NeverProposePath reports the entry of the owner's list that covers path, or
+// "". An entry covers the path itself and everything under it.
+func (p *Policy) NeverProposePath(path string) string {
+	if p == nil || p.Learn == nil || p.Learn.NeverPropose == nil {
+		return ""
+	}
+	for _, e := range p.Learn.NeverPropose.Paths {
+		c := strings.TrimRight(e, "/")
+		if c == "" {
+			return e // "/" covers everything
+		}
+		if path == c || strings.HasPrefix(path, c+"/") {
+			return e
+		}
+	}
+	return ""
+}
+
+// NeverProposeDest reports the entry of the owner's list that covers a
+// destination, or "". host may be empty and ip may be nil.
+func (p *Policy) NeverProposeDest(ip net.IP, host string) string {
+	if p == nil || p.Learn == nil || p.Learn.NeverPropose == nil {
+		return ""
+	}
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	for _, e := range p.Learn.NeverPropose.Hosts {
+		le := strings.ToLower(e)
+		if host == "" {
+			break
+		}
+		if strings.HasPrefix(le, "*.") {
+			if strings.HasSuffix(host, le[1:]) || host == le[2:] {
+				return e
+			}
+		} else if host == le {
+			return e
+		}
+	}
+	if ip != nil {
+		for _, e := range p.Learn.NeverPropose.CIDRs {
+			if _, n, err := net.ParseCIDR(e); err == nil && n.Contains(ip) {
+				return e
+			}
+		}
+	}
+	return ""
 }
 
 // Defaults are the fall-through verdicts when no rule matches. The safe values
@@ -134,6 +248,31 @@ type Defaults struct {
 	Exec      Action `yaml:"exec" json:"exec"`
 	FileWrite Action `yaml:"file_write" json:"file_write"`
 	Egress    Action `yaml:"egress" json:"egress"`
+	// Ingress is the fall-through for an inbound connection no ingress rule
+	// names. Omitted means allow, so a policy written before the family
+	// existed behaves exactly as it did.
+	Ingress Action `yaml:"ingress,omitempty" json:"ingress,omitempty"`
+}
+
+// IngressRule is one inbound rule; see package ingress for how it matches.
+type IngressRule = ingress.Rule
+
+// DecideIngress judges an inbound connection: the local port, the peer and the
+// workload that accepted it. The reason ends in "default" when no rule named
+// the connection, which is how a caller tells "inside the profile" from
+// "nobody said". It is advisory in this version: nothing blocks on it.
+func (p *Policy) DecideIngress(port int, peer netip.Addr, unit string) (Action, string) {
+	v := ingress.Decide(p.Ingress, port, peer, unit)
+	switch {
+	case v.Matched && v.Allow:
+		return Allow, "ingress rule: " + v.Rule
+	case v.Matched:
+		return Deny, "ingress rule: " + v.Rule
+	}
+	if p.Defaults.Ingress == Deny {
+		return Deny, "ingress default"
+	}
+	return Allow, "ingress default"
 }
 
 // EgressRule matches an outbound connection. A rule matches when every field it
@@ -305,6 +444,20 @@ func normalizeEgressPath(r *EgressRule) {
 func (p *Policy) Validate() error {
 	if p == nil {
 		return fmt.Errorf("policy: nil")
+	}
+	if p.Learn != nil {
+		if err := p.Learn.NeverPropose.validate(p.Name); err != nil {
+			return err
+		}
+		if len(p.Learn.Profile) > 128 || strings.ContainsAny(p.Learn.Profile, " \n\t") {
+			return fmt.Errorf("policy %q: learn.profile must be a short label with no spaces", p.Name)
+		}
+	}
+	if err := ingress.ValidateAll(p.Ingress); err != nil {
+		return fmt.Errorf("policy %q: %w", p.Name, err)
+	}
+	if d := p.Defaults.Ingress; d != "" && d != Allow && d != Deny {
+		return fmt.Errorf("policy %q: defaults.ingress %q must be allow or deny", p.Name, d)
 	}
 	if !p.Posture.validPosture() {
 		return fmt.Errorf("policy %q: invalid posture %q", p.Name, p.Posture)

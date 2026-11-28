@@ -75,6 +75,13 @@ type Subject struct {
 	// SignedToken is an optional AAuth-signed credential presented by a
 	// cooperative caller. Empty for a bare kernel event.
 	SignedToken []byte
+	// Binding is an optional transport proof the token is bound to: for an AAuth
+	// request, the signed *http.Request whose message signature proves the
+	// caller holds the token's key. It is opaque to the engine (typed any so this
+	// package imports no transport), and resolvers that do not need it ignore it.
+	// A resolver that reads it must still verify it; a Binding is never itself
+	// evidence of identity.
+	Binding any
 }
 
 // Principal is a resolved actor identity. Kind is "person", "agent", or

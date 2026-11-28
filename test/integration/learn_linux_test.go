@@ -247,6 +247,84 @@ func TestLearnRecordsUnwatchedWorkload(t *testing.T) {
 	}
 }
 
+// TestLearnRecordsDeletesAndRenames: a learn-cgroup process that removes a
+// file or renames one has that recorded with the path, and is not stopped. A
+// rename records both names: the one that went away and the one that appeared.
+func TestLearnRecordsDeletesAndRenames(t *testing.T) {
+	dir, id := learnCgroup(t, "mutate")
+	learnOn(t, id)
+	enter := func(p uint32) { enterCgroup(t, dir, p) }
+
+	victim := filepath.Join(E.tmp, "learn-unlink")
+	if err := os.WriteFile(victim, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, pid := E.gatedPid(t, enter, "unlink", victim)
+	if code != exitOK {
+		t.Fatalf("learn-cgroup unlink: exit %d, want ok (learning must never gate)", code)
+	}
+	if _, err := os.Stat(victim); !os.IsNotExist(err) {
+		t.Fatal("the unlink did not happen")
+	}
+	evs := eventsFor(pid, isLearned(enforcer.KindFileDelete))
+	if len(evs) != 1 || evs[0].Target != victim {
+		t.Fatalf("learned delete events = %v, want one for %s", targets(evs), victim)
+	}
+	if evs[0].CgroupID != id || evs[0].WouldDeny {
+		t.Fatalf("learned delete: cgroup %d (want %d), WouldDeny %v (want false)", evs[0].CgroupID, id, evs[0].WouldDeny)
+	}
+
+	from := filepath.Join(E.tmp, "learn-rename-from")
+	to := filepath.Join(E.tmp, "learn-rename-to")
+	_ = os.Remove(to)
+	if err := os.WriteFile(from, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, pid = E.gatedPid(t, enter, "rename", from, to)
+	if code != exitOK {
+		t.Fatalf("learn-cgroup rename: exit %d, want ok", code)
+	}
+	settle() // eventsFor returns at the FIRST match; a rename is two events
+	evs = eventsFor(pid, isLearned(enforcer.KindFileWrite))
+	got := map[string]bool{}
+	for _, ev := range evs {
+		got[ev.Target] = true
+	}
+	if !got[from] || !got[to] {
+		t.Fatalf("a learned rename must record both names, got %v, want %s and %s", targets(evs), from, to)
+	}
+}
+
+// TestLearnRecordsTwoNewNamesInOneDirectoryAsTwo: a name that does not exist
+// yet has no inode to key the dedup on. Two different new names must still be
+// two records, or a service's second file would vanish from its profile.
+func TestLearnRecordsTwoNewNamesInOneDirectoryAsTwo(t *testing.T) {
+	dir, id := learnCgroup(t, "newnames")
+	learnOn(t, id)
+	enter := func(p uint32) { enterCgroup(t, dir, p) }
+	for _, n := range []string{"a", "b"} {
+		from := filepath.Join(E.tmp, "learn-two-src-"+n)
+		to := filepath.Join(E.tmp, "learn-two-dst-"+n)
+		_ = os.Remove(to)
+		if err := os.WriteFile(from, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		code, pid := E.gatedPid(t, enter, "rename", from, to)
+		if code != exitOK {
+			t.Fatalf("rename %s: exit %d", n, code)
+		}
+		seen := false
+		for _, ev := range eventsFor(pid, isLearned(enforcer.KindFileWrite)) {
+			if ev.Target == to {
+				seen = true
+			}
+		}
+		if !seen {
+			t.Fatalf("the new name %s was not recorded", to)
+		}
+	}
+}
+
 // TestLearnNeverGatesTheWorkload is the safety property: a learn-cgroup process
 // is not subject to ANYTHING a watched process is. It reaches an endpoint that
 // is denied to watched processes and opens a raw socket (hard-denied to a

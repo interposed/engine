@@ -27,6 +27,8 @@ const (
 	SourceLSM      = "engine.lsm"   // the kernel BPF-LSM enforcer (a verdict)
 	SourceLearn    = "engine.learn" // the kernel learn plane (no verdict computed in-kernel)
 	SourceGuardian = "guardian.acs" // the cooperative plane
+	SourceADR      = "adr.ingress"  // the ADR addon's inbound sensor (a separate process)
+	SourceDaemon   = "daemon"       // the daemon itself: link state, gaps it accounts for
 )
 
 // Verdicts are what the runtime did. They match the enforcer dispositions, plus
@@ -37,6 +39,27 @@ const (
 	VerdictQuarantine = "quarantine"
 	VerdictObserve    = "observe"
 	VerdictLearned    = "learned"
+	// VerdictSeen marks a record from a sensor that only watches: nothing was
+	// decided, gated, or judged against policy. The ADR ingress sensor writes
+	// it. The learn loop does not fold it.
+	VerdictSeen = "seen"
+)
+
+// Kinds written by sensors outside the enforcer. The enforcer's own kinds come
+// from enforcer.EventKind.String().
+const (
+	KindAccept   = "net.accept" // inbound connections accepted on a local port
+	KindListen   = "net.listen" // a listening socket and the workload that owns it
+	KindADRState = "adr.state"  // the ADR link changed state (attached, lost, refused)
+)
+
+// Source classes for an inbound peer. An accept is keyed on the class, not on
+// the peer address, so a profile does not have to list the internet.
+const (
+	SrcLoopback  = "loopback"
+	SrcPrivate   = "private"    // RFC 1918, RFC 6598, unique-local v6
+	SrcLinkLocal = "link-local" // 169.254/16, fe80::/10
+	SrcPublic    = "public"
 )
 
 // NSForeign marks an object path seen outside the host's mount namespace.
@@ -106,6 +129,13 @@ type Object struct {
 	IP    string `json:"ip,omitempty"`
 	Port  int    `json:"port,omitempty"`
 	Proto string `json:"proto,omitempty"`
+	// net.accept: Port is the LOCAL port. Src is the source class of the peers
+	// and Peers is a bounded sample of their addresses (evidence, not the key).
+	Src   string   `json:"src,omitempty"`
+	Peers []string `json:"peers,omitempty"`
+	// PeersN is how many DISTINCT peers the record aggregates. Peers is only a
+	// sample of them, so this is what tells a handful from many.
+	PeersN int `json:"peers_n,omitempty"`
 }
 
 // Key is the normalised target a fact is keyed on.
@@ -113,7 +143,11 @@ type Object struct {
 //	exec, file.*  -> the path (the inode is evidence, not the key: it changes
 //	                 on every package upgrade)
 //	net.connect   -> host:port when a name was seen, else ip:port
+//	net.accept    -> ":port<-class" (the local port and the source class)
 func (o Object) Key() string {
+	if o.Src != "" {
+		return ":" + strconv.Itoa(o.Port) + "<-" + o.Src
+	}
 	if o.Host != "" {
 		return o.Host + ":" + strconv.Itoa(o.Port)
 	}
@@ -138,6 +172,19 @@ type Gap struct {
 	Count  uint64 `json:"count"`
 }
 
+// Detection is the block that turns an observation into a detection: the same
+// record, plus which rule judged it and how often it has fired.
+type Detection struct {
+	Class    string `json:"class"`
+	Severity string `json:"severity"` // low | medium | high
+	Rule     string `json:"rule"`
+	// BaselineGen is the generation of the rule set the record was judged
+	// against. 0 means the built-in rules, which need no rule set.
+	BaselineGen     uint64 `json:"baseline_gen,omitempty"`
+	Count           uint64 `json:"count"`
+	FirstForSubject bool   `json:"first_for_subject,omitempty"`
+}
+
 // Record is one observation.
 type Record struct {
 	V    int       `json:"v"`
@@ -160,6 +207,16 @@ type Record struct {
 	Rule string `json:"rule,omitempty"`
 
 	Gap *Gap `json:"gap,omitempty"`
+
+	// Count is how many events this one record stands for, when a sensor
+	// aggregates (accepts per port and source class per second). 0 means one.
+	Count uint64 `json:"count,omitempty"`
+	// Detection is set when the record is a detection.
+	Detection *Detection `json:"detection,omitempty"`
+	// Origin names where a record came from when it was not produced in this
+	// process: "adr:<instance>#<seq>" for a record streamed over the attach
+	// link. The seq is the sender's own; Seq above is this chain's.
+	Origin string `json:"origin,omitempty"`
 }
 
 // FactKey is "subject key | kind | object key": one fact key is one line in a

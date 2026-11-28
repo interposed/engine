@@ -27,6 +27,11 @@ const (
 	KindSocketCreate
 	KindFDPass // SCM_RIGHTS fd-passing on a Unix-domain socket
 	KindBPF    // bpf() syscall from a watched process (anti-tamper)
+	// KindGap is not an action: it says that Num events of one watch tree (or,
+	// for an unwatched process, one cgroup) were NOT recorded because that
+	// source went over its event budget. PID, Process, Tree and TreeRoot name
+	// the source. Every verdict was still applied; only the records are lost.
+	KindGap
 )
 
 // String returns the stable, dotted wire name for the kind. These names are
@@ -53,6 +58,8 @@ func (k EventKind) String() string {
 		return "fd.pass"
 	case KindBPF:
 		return "bpf"
+	case KindGap:
+		return "event.gap"
 	}
 	return "unknown"
 }
@@ -134,6 +141,21 @@ type Event struct {
 	// systemd unit's cgroup), 0 when unknown. It is the workload identity the
 	// record resolves to a unit name.
 	CgroupID uint64
+	// Tree is the watch-tree id of the acting process, 0 when it has none (an
+	// unwatched process, a learn-plane event). It is assigned when the tree's
+	// root is watched, inherited at fork, and never reused within a backend's
+	// lifetime; tree-scoped approvals are keyed on it.
+	Tree uint32
+	// TreeRoot is the pid of the process that was watched to start that tree.
+	// A label for naming the tree (the process may have exited and the number
+	// may since have been reused); approvals key on Tree, never on this.
+	TreeRoot int
+	// Num is a kind-specific number the backend read in the hook: the signal
+	// number (signal), the socket address family (socket.create), the bpf()
+	// command (bpf). 0 for every other kind.
+	Num uint32
+	// TargetPID is the pid a signal or a ptrace was aimed at; 0 otherwise.
+	TargetPID int
 	// Dest is the destination of a net.connect event, nil otherwise.
 	Dest *Dest
 	// Host is the name a DNS answer gave Dest.IP, when one was observed. It is a
@@ -195,6 +217,13 @@ type PreAuth struct {
 	Target    string
 	ExpiresAt time.Time
 	Reason    string
+	// Tree, when non-zero, is the watch tree of the request this approval
+	// answers (the Event.Tree of the refused action). A pid is only a number:
+	// once its process has exited it names whatever process is given that
+	// number next, possibly in another tree. With Tree set, a pid-addressed
+	// approval is refused unless PID is still a live process of that tree.
+	// The TreeID forms of the backend need no pid at all and are preferred.
+	Tree uint32
 }
 
 // Enforcer is the portable contract implemented by the Linux BPF-LSM backend

@@ -5,12 +5,15 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net"
+	"net/netip"
 	gopath "path"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/interposed/engine/enforcer"
+	"github.com/interposed/engine/ingress"
+	"github.com/interposed/engine/observe"
 	"github.com/interposed/engine/policy"
 )
 
@@ -19,6 +22,15 @@ const (
 	FamilyExec   = "exec"
 	FamilyFile   = "file"
 	FamilyEgress = "egress"
+	// FamilyIngress is the inbound family. Its rules are detect-only: they say
+	// what is inside the profile, and nothing blocks on them.
+	FamilyIngress = "ingress"
+
+	// PublicPeersForAny is how many distinct public sources a port must have
+	// been reached from before the synthesizer treats it as public-facing and
+	// suggests "from: any". At or below it, public sources on a port are a
+	// scan or a mistake until the owner says otherwise.
+	PublicPeersForAny = 20
 )
 
 // Window bounds which days of evidence a proposal draws on. A zero From or To
@@ -57,10 +69,54 @@ type ProposedRule struct {
 	Exec   *policy.ExecRule   `json:"exec,omitempty"`
 	File   *policy.FileRule   `json:"file,omitempty"`
 	Egress *policy.EgressRule `json:"egress,omitempty"`
+	// Ingress is an inbound rule. It is detect-only: it widens what counts as
+	// normal, it never opens or closes a port.
+	Ingress *policy.IngressRule `json:"ingress,omitempty"`
 	// Note says anything the owner should know before ticking the rule - today,
 	// that a file rule names a directory and covers everything under it.
 	Note     string     `json:"note,omitempty"`
 	Evidence []Evidence `json:"evidence"`
+	// Band grades the evidence: BandStrong, BandLow (seen once or twice on one
+	// day) or BandTemp (built from names that never repeat). Nothing is cut off
+	// by a minimum (owner decision): weak rules are shown, graded, and not
+	// suggested.
+	Band string `json:"band"`
+	// Suggested is whether a review screen should tick the rule by default:
+	// strong evidence only.
+	Suggested bool `json:"suggested"`
+}
+
+// Evidence bands.
+const (
+	BandStrong = "strong"
+	BandLow    = "low"
+	BandTemp   = "temp"
+)
+
+// lowEvidenceCount and unnamedFoldAt are the grading and folding points. They
+// decide how a rule is shown, never whether it exists.
+const (
+	lowEvidenceCount = 3
+	unnamedFoldAt    = 5 // more than this many unnamed addresses on one port for one subject fold into one held entry
+)
+
+// bandOf grades a rule's evidence.
+func bandOf(evs []Evidence, temp bool) string {
+	if temp {
+		return BandTemp
+	}
+	var n uint64
+	days := 0
+	for _, e := range evs {
+		n += e.Count
+		if e.Days > days {
+			days = e.Days
+		}
+	}
+	if n < lowEvidenceCount && days <= 1 {
+		return BandLow
+	}
+	return BandStrong
 }
 
 // HeldBack is something that was seen and is outside the policy, but that the
@@ -107,6 +163,10 @@ type Options struct {
 	// proposed: a workload that can write the daemon's policy or keys can
 	// rewrite its own rules.
 	StateDir string
+
+	// netFacing is the subjects that accept connections from off the machine,
+	// derived from the facts by Synthesize, Readiness and Assess.
+	netFacing map[string]bool
 }
 
 // pseudoFS are kernel-backed trees. A write there is an ioctl-like poke at the
@@ -207,6 +267,12 @@ func DecideEgress(pol *policy.Policy, ip net.IP, port int, host string) (policy.
 	return act, why
 }
 
+// reasonOwnerList is the hold-back reason for something on the never-propose
+// list the owner signed into the policy.
+func reasonOwnerList(entry string) string {
+	return "never proposed: on this policy's own never-propose list (" + entry + ")"
+}
+
 // class is what the synthesizer decided about one fact.
 type class int
 
@@ -221,6 +287,19 @@ const (
 // propose / hold-back / ignore decision lives, shared by Synthesize and
 // Readiness so the two can never disagree.
 func classify(f *Fact, pol *policy.Policy, o Options) (c class, family, reason string) {
+	c, family, reason = classifyFact(f, pol, o)
+	if c == classPropose && observe.IsSessionUnit(factUnit(f)) {
+		return classHeld, family, reasonSession
+	}
+	return c, family, reason
+}
+
+// reasonSession holds back whatever a person did in a login session: it is
+// shown so an install or a build is visible, but an admin's shell is not a
+// workload and never becomes a rule.
+const reasonSession = "never proposed: done by a person in a login session, not by a service"
+
+func classifyFact(f *Fact, pol *policy.Policy, o Options) (c class, family, reason string) {
 	switch f.Kind {
 	case KindExec:
 		if f.Object.NS != "" {
@@ -238,6 +317,12 @@ func classify(f *Fact, pol *policy.Policy, o Options) (c class, family, reason s
 		if id.Zero() {
 			return classHeld, FamilyExec, "never proposed: the binary has no stable on-disk identity (memfd or deleted file)"
 		}
+		if e := pol.NeverProposePath(gopath.Clean(path)); e != "" {
+			return classHeld, FamilyExec, reasonOwnerList(e)
+		}
+		if shells[gopath.Base(path)] && o.netFacing[f.Subject] {
+			return classHeld, FamilyExec, "never proposed: a shell started by a service that accepts network connections"
+		}
 		if !strings.HasPrefix(path, "/") {
 			return classHeld, FamilyExec, "never proposed: the path did not resolve"
 		}
@@ -247,11 +332,10 @@ func classify(f *Fact, pol *policy.Policy, o Options) (c class, family, reason s
 		return classPropose, FamilyExec, ""
 
 	case KindFileWrite:
-		if f.Object.NS != "" {
-			return classHeld, FamilyFile, reasonForeignNS
-		}
+		// Pseudo targets first: an anon inode or a /proc file is noise in
+		// any mount namespace, and must not show up as a held-back path.
 		path := gopath.Clean(f.Object.Path)
-		if !strings.HasPrefix(path, "/") {
+		if !strings.HasPrefix(f.Object.Path, "/") {
 			return classIgnored, FamilyFile, ""
 		}
 		for _, p := range pseudoFS {
@@ -259,17 +343,47 @@ func classify(f *Fact, pol *policy.Policy, o Options) (c class, family, reason s
 				return classIgnored, FamilyFile, ""
 			}
 		}
+		if f.Object.NS != "" {
+			return classHeld, FamilyFile, reasonForeignNS
+		}
 		act, why := pol.DecideFileWrite(path)
 		if act == policy.Allow {
 			return classCovered, FamilyFile, ""
 		}
+		if f.Fold == FoldTempRoot {
+			return classHeld, FamilyFile, "files with names that never repeat, written directly in " + path + ": allowing them means allowing " + path + " itself"
+		}
 		if r := neverProposeWrite(path, o.StateDir); r != "" {
 			return classHeld, FamilyFile, r
+		}
+		if e := pol.NeverProposePath(path); e != "" {
+			return classHeld, FamilyFile, reasonOwnerList(e)
 		}
 		if !strings.HasSuffix(why, "default") {
 			return classHeld, FamilyFile, "the policy explicitly refuses this (" + why + ")"
 		}
 		return classPropose, FamilyFile, ""
+
+	case KindAccept:
+		if f.Object.NS != "" {
+			return classHeld, FamilyIngress, "seen inside a container or another network namespace: the port is not this host's"
+		}
+		if f.Object.Src == ingress.FromLoopback || f.Object.Src == "" || f.Object.Port <= 0 {
+			// A port reached only from this machine is local plumbing. It is
+			// left out of the ingress rules altogether.
+			return classIgnored, FamilyIngress, ""
+		}
+		v := ingress.DecideClass(pol.Ingress, f.Object.Port, f.Object.Src, factPeers(f), factUnit(f))
+		if v.Covered() {
+			return classCovered, FamilyIngress, ""
+		}
+		if v.Matched {
+			return classHeld, FamilyIngress, "the policy explicitly refuses this (" + v.Rule + ")"
+		}
+		if _, _, held, ok := ingressRuleOf(f); !ok {
+			return classHeld, FamilyIngress, held
+		}
+		return classPropose, FamilyIngress, ""
 
 	case KindConnect:
 		if f.Object.Proto == ProtoLoopback {
@@ -298,6 +412,9 @@ func classify(f *Fact, pol *policy.Policy, o Options) (c class, family, reason s
 		}
 		if r := neverProposeEgress(ip); r != "" {
 			return classHeld, FamilyEgress, r
+		}
+		if e := pol.NeverProposeDest(ip, f.Object.Host); e != "" {
+			return classHeld, FamilyEgress, reasonOwnerList(e)
 		}
 		if ip == nil && f.Object.Host == "" {
 			return classIgnored, FamilyEgress, ""
@@ -339,7 +456,7 @@ func ruleID(family, object string) string {
 
 // ruleFor builds the narrowest rule that covers a fact. Nothing is generalised:
 // an exec rule names one path, a file rule one path, an egress rule one host or
-// one address and its port. A rule broader than its evidence is a rule the
+// one address (on any port: see below). A rule broader than its evidence is a rule the
 // owner did not really approve.
 func ruleFor(family string, f *Fact) ProposedRule {
 	pr := ProposedRule{Family: family}
@@ -348,21 +465,28 @@ func ruleFor(family string, f *Fact) ProposedRule {
 		pr.Exec = &policy.ExecRule{Action: policy.Allow, Path: f.Object.Path}
 	case FamilyFile:
 		pr.File = &policy.FileRule{Action: policy.Allow, Path: gopath.Clean(f.Object.Path)}
-		if f.Dir {
+		switch {
+		case f.Fold == FoldTempName:
+			pr.Note = "temp files: names that never repeat (temp, swap, random, digest) were folded into their directory, so this rule covers every file under it"
+		case f.Dir:
 			pr.Note = "a runtime directory: this rule covers every file under it, because the files written there have names that do not repeat"
 		}
+	case FamilyIngress:
+		r, note, _, _ := ingressRuleOf(f)
+		pr.Ingress, pr.Note = &r, note
 	case FamilyEgress:
-		er := &policy.EgressRule{Action: policy.Allow, Port: f.Object.Port}
+		// A destination is proposed as a host with no port, the way an owner
+		// writes one by hand: the name (or the address) is what gets reviewed,
+		// and the rule covers every port on it.
+		er := &policy.EgressRule{Action: policy.Allow}
 		if f.Object.Proto == ProtoLoopback {
-			er.CIDR, er.Port = f.Object.IP, 0
+			er.CIDR = f.Object.IP
 			pr.Note = "loopback, every port: local services reach each other on ports that do not repeat, so this one rule covers connections to this machine itself"
 		} else if f.Object.Host != "" {
 			er.Host = f.Object.Host
 		} else if ip := net.ParseIP(f.Object.IP); ip != nil {
-			// An address with no name is an exact host:<ip> rule. The policy
-			// model keeps port-specific verdicts on host rules; a CIDR rule
-			// covers its whole range on every port, which is broader than one
-			// observed address and port.
+			// An address with no name is an exact host:<ip> rule, not a CIDR:
+			// it names the one address that was seen.
 			er.Host = ip.String()
 			pr.Note = "an address, not a name: no DNS answer was seen for it, so the rule pins this one address"
 		}
@@ -375,15 +499,135 @@ func ruleFor(family string, f *Fact) ProposedRule {
 // subjects doing the same thing produce one rule with two pieces of evidence.
 func objectOf(family string, f *Fact) string {
 	if f.Object.NS != "" {
+		if family == FamilyIngress {
+			return fmt.Sprintf("port %d (inside a container or another network namespace)", f.Object.Port)
+		}
 		return f.Object.Path + " (inside a container or private mount namespace)"
 	}
 	if family == FamilyFile {
+		if f.Fold == FoldTempRoot {
+			return gopath.Clean(f.Object.Path) + " (files directly in it)"
+		}
 		return gopath.Clean(f.Object.Path)
+	}
+	if family == FamilyIngress {
+		// The workload is part of what an inbound rule covers, so two units
+		// on one port are two lines.
+		r, _, _, ok := ingressRuleOf(f)
+		if ok {
+			return ingressObject(r)
+		}
+		return ingressObject(policy.IngressRule{Port: f.Object.Port, From: f.Object.Src, To: r.To})
+	}
+	if family == FamilyEgress && f.Object.Proto != ProtoLoopback {
+		// One rule per destination, whatever ports it was reached on.
+		if f.Object.Host != "" {
+			return f.Object.Host
+		}
+		if ip := net.ParseIP(f.Object.IP); ip != nil {
+			return ip.String()
+		}
 	}
 	return f.Object.Key()
 }
 
-var familyOrder = map[string]int{FamilyEgress: 0, FamilyExec: 1, FamilyFile: 2}
+// addEvidence appends ev, or folds it into the entry the same subject already
+// has: one service reaching one host on two ports is one line of evidence.
+func addEvidence(evs []Evidence, ev Evidence) []Evidence {
+	for i := range evs {
+		e := &evs[i]
+		if e.Subject != ev.Subject {
+			continue
+		}
+		e.Count += ev.Count
+		if ev.Days > e.Days {
+			e.Days = ev.Days
+		}
+		if ev.First.Before(e.First) {
+			e.First = ev.First
+		}
+		if ev.Last.After(e.Last) {
+			e.Last = ev.Last
+		}
+		e.Samples = append(e.Samples, ev.Samples...)
+		return evs
+	}
+	return append(evs, ev)
+}
+
+var familyOrder = map[string]int{FamilyEgress: 0, FamilyIngress: 1, FamilyExec: 2, FamilyFile: 3}
+
+// shells are the programs whose start by a network-facing service is the
+// classic sign of a break-in, not a behaviour to add to its profile.
+var shells = map[string]bool{"sh": true, "bash": true, "dash": true, "zsh": true, "ash": true, "ksh": true,
+	"fish": true, "busybox": true, "csh": true, "tcsh": true}
+
+// netFacing returns the subjects that accepted a connection from somewhere
+// other than this machine.
+func netFacing(facts []Fact) map[string]bool {
+	out := map[string]bool{}
+	for i := range facts {
+		f := &facts[i]
+		if f.Kind == KindAccept && f.Object.Src != "" && f.Object.Src != ingress.FromLoopback {
+			out[f.Subject] = true
+		}
+	}
+	return out
+}
+
+// factPeers parses the peer addresses an inbound fact remembers.
+func factPeers(f *Fact) []netip.Addr {
+	out := make([]netip.Addr, 0, len(f.Peers))
+	for _, s := range f.Peers {
+		if a, err := netip.ParseAddr(s); err == nil {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// factUnit is the systemd unit an inbound fact's subject names, or "".
+func factUnit(f *Fact) string { return strings.TrimPrefix(unitOnly(f.Subject), "unit:") }
+
+func unitOnly(subject string) string {
+	if strings.HasPrefix(subject, "unit:") {
+		return subject
+	}
+	return ""
+}
+
+// ingressRuleOf builds the rule that would cover an inbound fact, and a note
+// for the owner. ok is false when no rule may be suggested, with the reason.
+func ingressRuleOf(f *Fact) (r policy.IngressRule, note, held string, ok bool) {
+	r = policy.IngressRule{Action: ingress.Allow, Port: f.Object.Port, Proto: "tcp"}
+	if u := factUnit(f); u != "" {
+		r.To = "unit:" + u
+	}
+	peers := factPeers(f)
+	switch f.Object.Src {
+	case ingress.FromPublic:
+		n := len(f.Peers)
+		if f.PeersN > n {
+			n = f.PeersN
+		}
+		if n <= PublicPeersForAny && !f.PeersMore {
+			return r, "", fmt.Sprintf("only %d public source(s) connected to this port: a scan or a mistake until you say otherwise", n), false
+		}
+		r.From = ingress.FromAny
+		return r, "a public-facing port: many different public sources connected, so the rule is from anywhere and never a list of addresses", "", true
+	case ingress.FromPrivate, ingress.FromLinkLocal:
+		from, err := ingress.Covering(f.Object.Src, peers)
+		if err != nil || f.PeersMore {
+			from = f.Object.Src
+		}
+		r.From = from
+		if from != f.Object.Src {
+			note = "every source seen was inside this one range"
+		}
+		return r, note, "", true
+	}
+	return r, "", "", false
+}
 
 // Synthesize returns the proposal for a set of facts against the policy in
 // force. It is a pure function: no I/O, no clock. Every fact that is outside
@@ -404,7 +648,10 @@ func Synthesize(facts []Fact, pol *policy.Policy, w Window, st Stats, o Options)
 		p.Window.To = st.To
 	}
 	rules := map[string]*ProposedRule{}
+	temp := map[string]bool{}
 	held := map[string]*HeldBack{}
+	o.netFacing = netFacing(facts)
+	unnamed := unnamedPerPort(facts, w)
 	for i := range facts {
 		f := &facts[i]
 		ev, ok := windowed(f, w)
@@ -414,6 +661,13 @@ func Synthesize(facts []Fact, pol *policy.Policy, w Window, st Stats, o Options)
 		p.Window.Facts++
 		c, family, reason := classify(f, pol, o)
 		obj := objectOf(family, f)
+		if c == classPropose && family == FamilyEgress && f.Object.Host == "" && f.Object.Proto != ProtoLoopback &&
+			unnamed[f.Subject+"|"+fmt.Sprint(f.Object.Port)] > unnamedFoldAt {
+			// Many addresses with no name on one port (a CDN, a pool): one held
+			// entry, not one host:<ip> rule per address.
+			c, obj = classHeld, fmt.Sprintf("addresses with no DNS name, port %d", f.Object.Port)
+			reason = "many addresses with no DNS name on one port (a CDN or a pool): name the destination by hand, or allow its range"
+		}
 		switch c {
 		case classIgnored:
 			p.Ignored++
@@ -434,10 +688,19 @@ func Synthesize(facts []Fact, pol *policy.Policy, w Window, st Stats, o Options)
 				r = &nr
 				rules[id] = r
 			}
-			r.Evidence = append(r.Evidence, ev)
+			if family == FamilyEgress {
+				r.Evidence = addEvidence(r.Evidence, ev)
+			} else {
+				r.Evidence = append(r.Evidence, ev)
+			}
+			if f.Fold == FoldTempName {
+				temp[id] = true
+			}
 		}
 	}
-	for _, r := range rules {
+	for id, r := range rules {
+		r.Band = bandOf(r.Evidence, temp[id])
+		r.Suggested = r.Band == BandStrong
 		sort.Slice(r.Evidence, func(i, j int) bool { return r.Evidence[i].Subject < r.Evidence[j].Subject })
 		p.Rules = append(p.Rules, *r)
 	}
@@ -476,9 +739,28 @@ func ruleObject(r ProposedRule) string {
 		if r.Egress.Host == "" {
 			return r.Egress.CIDR
 		}
+		if r.Egress.Port == 0 {
+			return r.Egress.Host
+		}
 		return fmt.Sprintf("%s:%d", r.Egress.Host, r.Egress.Port)
+	case r.Ingress != nil:
+		return ingressObject(*r.Ingress)
 	}
 	return ""
+}
+
+// ingressObject is an inbound rule's target as text: "port 443 from any to
+// unit:web.service".
+func ingressObject(r policy.IngressRule) string {
+	from := r.From
+	if from == "" {
+		from = ingress.FromAny
+	}
+	s := fmt.Sprintf("port %d from %s", r.Port, from)
+	if r.To != "" {
+		s += " to " + r.To
+	}
+	return s
 }
 
 // Object renders the rule's target as text ("api.stripe.com:443", a path).
@@ -490,14 +772,57 @@ func (r ProposedRule) Object() string { return ruleObject(r) }
 // reaches zero and stays there, moving to enforce will not break the workload.
 func Readiness(facts []Fact, pol *policy.Policy, w Window, o Options) int {
 	n := 0
+	o.netFacing = netFacing(facts)
 	for i := range facts {
 		f := &facts[i]
 		if _, ok := windowed(f, w); !ok {
 			continue
+		}
+		if f.Kind == KindAccept {
+			continue // inbound rules are detect-only: enforce blocks nothing there
 		}
 		if c, _, _ := classify(f, pol, o); c == classHeld || c == classPropose {
 			n++
 		}
 	}
 	return n
+}
+
+// Assessment is what the policy says about one fact, for a caller that is not
+// building a proposal: the daemon deciding whether a behaviour is outside the
+// applied profile.
+type Assessment struct {
+	Covered bool   // the policy allows it
+	Ignored bool   // noise, or local plumbing: never a detection
+	Held    bool   // outside the policy, and never proposed (the high-severity case)
+	Family  string // exec | file | egress | ingress
+	Reason  string // why it is held back, when it is
+}
+
+// Assess classifies one fact against the policy with the same code a proposal
+// uses, so "outside the profile" and "would be proposed" can never disagree.
+// netFacing says whether the fact's subject accepts connections from off the
+// machine (Table.NetFacing), which is what makes a shell it starts a held-back
+// behaviour.
+func Assess(f *Fact, netFacing bool, pol *policy.Policy, o Options) Assessment {
+	o.netFacing = map[string]bool{f.Subject: netFacing}
+	c, family, reason := classify(f, pol, o)
+	return Assessment{Covered: c == classCovered, Ignored: c == classIgnored, Held: c == classHeld, Family: family, Reason: reason}
+}
+
+// unnamedPerPort counts, per subject and port, the distinct unnamed non-loopback
+// destinations in the window.
+func unnamedPerPort(facts []Fact, w Window) map[string]int {
+	out := map[string]int{}
+	for i := range facts {
+		f := &facts[i]
+		if f.Kind != KindConnect || f.Object.Host != "" || f.Object.Proto == ProtoLoopback {
+			continue
+		}
+		if _, ok := windowed(f, w); !ok {
+			continue
+		}
+		out[f.Subject+"|"+fmt.Sprint(f.Object.Port)]++
+	}
+	return out
 }

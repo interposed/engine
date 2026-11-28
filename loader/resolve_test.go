@@ -238,7 +238,8 @@ func TestPreauthTargetsEncoding(t *testing.T) {
 	}
 
 	ts, err := preauthTargets(enforcer.PreAuth{Kind: enforcer.KindExec, Target: "/bin/tool"}, stat)
-	if err != nil || len(ts) != 1 {
+	// exec + the open approval it carries for the same inode
+	if err != nil || len(ts) != 2 {
 		t.Fatalf("exec: %v / %d targets", err, len(ts))
 	}
 	if ts[0].kind != uint16(enforcer.KindExec) || ts[0].port != 0 {

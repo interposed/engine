@@ -7,3 +7,6 @@ package compile
 // Linux only by the unit tests. Keeping the signature lets compile.go stay
 // platform-independent.
 func kernelDev(stDev uint64) uint64 { return stDev }
+
+// btrfsResolvable: no kernel identity to disagree with off Linux.
+func btrfsResolvable(string) bool { return true }

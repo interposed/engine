@@ -90,16 +90,50 @@ func (u Unit) Learnable(exclude map[string]bool) bool {
 	return true
 }
 
+// IsSessionUnit reports whether name is a per-user login slice
+// ("user-1000.slice"): the level-2 cgroup that holds a person's SSH and
+// console sessions. Its activity is an admin at work, not a workload.
+func IsSessionUnit(name string) bool {
+	if !strings.HasPrefix(name, "user-") || !strings.HasSuffix(name, ".slice") {
+		return false
+	}
+	uid := name[len("user-") : len(name)-len(".slice")]
+	if uid == "" {
+		return false
+	}
+	for _, c := range uid {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// Session reports whether the unit is a login slice under user.slice.
+func (u Unit) Session() bool { return u.Slice == "user.slice" && IsSessionUnit(u.Name) }
+
 // UnitIndex resolves a cgroup id to a unit name.
 type UnitIndex map[uint64]string
 
 // IndexUnits builds the id -> name index and the list of learnable ids.
+// Login sessions are left out; see IndexUnitsWithSessions.
 func IndexUnits(units []Unit, exclude map[string]bool) (UnitIndex, []uint64) {
+	return indexUnits(units, exclude, false)
+}
+
+// IndexUnitsWithSessions is IndexUnits plus the login slices, for a caller
+// that wants to SEE what people do in their sessions (an install, a build).
+// The synthesizer never proposes a rule from a session; it holds them back.
+func IndexUnitsWithSessions(units []Unit, exclude map[string]bool) (UnitIndex, []uint64) {
+	return indexUnits(units, exclude, true)
+}
+
+func indexUnits(units []Unit, exclude map[string]bool, sessions bool) (UnitIndex, []uint64) {
 	idx := make(UnitIndex, len(units))
 	var learn []uint64
 	for _, u := range units {
 		idx[u.ID] = u.Name
-		if u.Learnable(exclude) {
+		if u.Learnable(exclude) || (sessions && u.Session() && !exclude[u.Name]) {
 			learn = append(learn, u.ID)
 		}
 	}

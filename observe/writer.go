@@ -449,3 +449,52 @@ func Verify(dir string) (uint64, error) {
 	}
 	return count, nil
 }
+
+// LastOrigin finds the highest sequence number among records whose Origin is
+// prefix followed by a number ("adr:<instance>#" -> the n in "...#n"). It reads
+// the log newest file first and stops at the first file that holds any such
+// record. maxFiles bounds how many files it will read (0 means all of them):
+// the caller is recovering a cursor that was at most a few seconds stale, so
+// the answer is in the newest file or two, and an unbounded search would let
+// whoever chooses the prefix make it read the whole log.
+func LastOrigin(dir, prefix string, maxFiles int) (seq uint64, found bool, err error) {
+	fs, err := files(dir)
+	if err != nil {
+		return 0, false, err
+	}
+	if maxFiles > 0 && len(fs) > maxFiles {
+		fs = fs[len(fs)-maxFiles:]
+	}
+	needle := []byte(`"origin":"` + prefix)
+	for i := len(fs) - 1; i >= 0 && !found; i-- {
+		f, err := os.Open(fs[i])
+		if err != nil {
+			return 0, false, err
+		}
+		rd := bufio.NewReaderSize(f, 1<<16)
+		for {
+			line, rerr := rd.ReadBytes('\n')
+			if j := bytes.Index(line, needle); j >= 0 && len(line) > 0 && line[len(line)-1] == '\n' {
+				rest := line[j+len(needle):]
+				var n uint64
+				k := 0
+				for k < len(rest) && rest[k] >= '0' && rest[k] <= '9' {
+					n = n*10 + uint64(rest[k]-'0')
+					k++
+				}
+				// The number must be the whole remainder of the origin string.
+				if k > 0 && k < len(rest) && rest[k] == '"' {
+					found = true
+					if n > seq {
+						seq = n
+					}
+				}
+			}
+			if rerr != nil {
+				break
+			}
+		}
+		_ = f.Close()
+	}
+	return seq, found, nil
+}
