@@ -239,3 +239,34 @@ func TestGuardKeepsPolicyDenyAsDeny(t *testing.T) {
 		t.Fatalf("disposition = %q, want deny", sink.evs[0].Disposition)
 	}
 }
+
+// TestLearnedEventIsRecordedNeverResolved pins the safety of the learn plane at
+// the runner: a learned exec event must not enter the verdict path. In enforce
+// posture that path would quarantine it and consult the approval gate, and an
+// approval grants the inode - turning a passive record of an unwatched workload
+// into an allow. It must be recorded as "learned" and nothing else.
+func TestLearnedEventIsRecordedNeverResolved(t *testing.T) {
+	for _, observe := range []bool{true, false} {
+		c, n, sink := testConfig(t, observe, nil)
+		g := &fakeGate{decision: enforcer.DecisionAllow}
+		c.Gate = g
+		ev := execEvent(1, 77, "/opt/app/worker")
+		ev.Learned = true
+		c.handle(context.Background(), ev)
+		if g.calls != 0 {
+			t.Fatalf("observe=%v: a learned event consulted the gate %d times, want 0", observe, g.calls)
+		}
+		if got := dispOf(sink); got != enforcer.DispLearned {
+			t.Fatalf("observe=%v: disposition = %q, want learned", observe, got)
+		}
+		if n.Allowed(enforcer.FileID{Dev: 1, Ino: 77}) {
+			t.Fatalf("observe=%v: a learned event granted the inode", observe)
+		}
+	}
+	// A learned non-exec event is not relabelled as a deny either.
+	c, _, sink := testConfig(t, false, nil)
+	c.handle(context.Background(), &enforcer.Event{Kind: enforcer.KindFileWrite, Target: "/var/log/x", Learned: true})
+	if got := dispOf(sink); got != enforcer.DispLearned {
+		t.Fatalf("learned file.write disposition = %q, want learned (never deny)", got)
+	}
+}

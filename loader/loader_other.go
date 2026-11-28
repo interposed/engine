@@ -11,15 +11,17 @@ import (
 	"runtime"
 )
 
-// ErrUnsupported is returned by New on any non-Linux platform.
-var ErrUnsupported = errors.New("loader: the BPF-LSM enforcer requires Linux")
-
 // Loader is unavailable off Linux.
 type Loader struct{}
 
 // New always fails off Linux.
 func New() (*Loader, error) {
 	return nil, errUnsupported()
+}
+
+// Preflight always refuses off Linux, with ErrUnsupported.
+func Preflight() error {
+	return preflight(preflightEnv{goos: runtime.GOOS, goarch: runtime.GOARCH})
 }
 
 func errUnsupported() error {

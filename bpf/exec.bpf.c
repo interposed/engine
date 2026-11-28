@@ -13,12 +13,6 @@
 
 char LICENSE[] SEC("license") = "GPL";
 
-static __always_inline __u8 watched(__u32 tgid)
-{
-	__u8 *w = bpf_map_lookup_elem(&watched_pids, &tgid);
-	return w ? *w : 0;
-}
-
 SEC("lsm/bprm_check_security")
 int BPF_PROG(core_bprm_check, struct linux_binprm *bprm, int ret)
 {
@@ -48,29 +42,57 @@ int BPF_PROG(core_bprm_check, struct linux_binprm *bprm, int ret)
 
 	/* Deny is global: any process, watched or not, is denied exec of a
 	 * denied inode. */
-	if (id_verdict(id) & ID_DENIED) {
-		emit(bpf_get_current_pid_tgid() >> 32, EV_EXEC, id, 0, buf, n);
+	struct file_id rid = file_identity_raw(file); /* unlinked-but-open included */
+	if (id_verdict(rid) & ID_DENIED) {
+		emit(bpf_get_current_pid_tgid() >> 32, EV_EXEC, rid, 0, buf, n);
 		return -EPERM;
 	}
 
 	__u32 tgid = bpf_get_current_pid_tgid() >> 32;
-	if (!watched(tgid)) {
+	__u8 mode;
+	struct watch_val *fast = bpf_map_lookup_elem(&watched_pids, &tgid);
+	if (fast) {
+		mode = fast->mode;
+	} else {
 		/* Fork propagation (guard.bpf.c) may have failed to record this child
 		 * when watched_pids is full, leaving a watched tree's descendant
-		 * untracked. watched_eff walks real_parent (when the set is degraded)
-		 * to find a watched ancestor; if one exists this is such an escape:
-		 * re-record the child, and if that insert also fails (the map is truly
-		 * exhausted) deny the exec fail-closed rather than let an untrackable
-		 * child of a watched process run. A child of an unwatched parent is a
-		 * normal process and is allowed. */
-		__u8 av = watched_eff(tgid);
-		if (!av)
-			return 0; /* genuinely unwatched tree: only deny applies */
-		if (bpf_map_update_elem(&watched_pids, &tgid, &av, BPF_ANY)) {
+		 * untracked. watch_ptr consults the task-local mark and (when the set
+		 * is degraded) walks real_parent to find a watched ancestor; if one
+		 * exists this is such an escape: re-record the child with the whole
+		 * mark (mode, egress handle, tree id), and if that insert also fails
+		 * (the map is truly exhausted) deny the exec fail-closed rather than
+		 * let an untrackable child of a watched process run. A child of an
+		 * unwatched parent is a normal process and is allowed. */
+		struct watch_val *av = watch_ptr(tgid);
+		if (!av) {
+			/* genuinely unwatched tree: only deny applies. Learn plane:
+			 * a workload in a learn cgroup has the exec recorded; nothing
+			 * is decided here. */
+			if (learn_obj_want(EV_EXEC, id))
+				emit_full(tgid, EV_EXEC, id, learn_wd(), buf, n, 0);
+			return 0;
+		}
+		struct watch_val copy = *av;
+		mode = copy.mode;
+		if (bpf_map_update_elem(&watched_pids, &tgid, &copy, BPF_ANY)) {
 			emit(tgid, EV_EXEC, id, 0, "(watch-full)", 12);
 			return -EPERM; /* cannot track a watched tree's child: fail closed */
 		}
 		/* now tracked; fall through to the normal watched checks */
+	}
+
+	/* An egress-only process is governed on its IP egress and nothing else:
+	 * its exec is not gated (the global deny above still applied to it, as it
+	 * does to every process on the box). */
+	if (mode == WATCH_EGRESS)
+		return 0;
+
+	/* Host mount namespace requirement (opt-in, see common.bpf.h): outside the
+	 * host namespace no allow and no approval applies. Hard in either posture,
+	 * like every "the path cannot be trusted" denial here. */
+	if (foreign_mntns()) {
+		emit(tgid, EV_EXEC, id, 0, "(foreign-mntns)", 15);
+		return -EPERM;
 	}
 
 	/* A1: an unlinked / memfd binary has no stable identity. Deny it for a

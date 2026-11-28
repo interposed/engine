@@ -202,20 +202,64 @@ type preauthTarget struct {
 	tgt  [16]byte
 }
 
+// Kernel event kinds (enum event_kind in common.bpf.h). The portable
+// enforcer.EventKind numbers agree with the wire for every kind except the last
+// two, which are swapped (the wire has EV_BPF = 9, EV_FDPASS = 10), so a kind
+// is always translated before it is written into a kernel key.
+const (
+	wireFileOpen     uint16 = 2
+	wirePtrace       uint16 = 7
+	wireSocketCreate uint16 = 8
+	wireBPF          uint16 = 9
+	wireFDPass       uint16 = 10
+)
+
+// wireKind translates a portable event kind to the kernel's number.
+func wireKind(k enforcer.EventKind) uint16 {
+	switch k {
+	case enforcer.KindFDPass:
+		return wireFDPass
+	case enforcer.KindBPF:
+		return wireBPF
+	}
+	return uint16(k)
+}
+
+// preauthIsTree reports whether a kind's approval is scoped to a watch TREE
+// rather than to one pid and one target: socket-create, ptrace and fd-pass have
+// no target an approver could name ahead of time, and each attempt comes from a
+// fresh child, so the approval covers the whole watched tree for its lifetime.
+func preauthIsTree(k enforcer.EventKind) bool {
+	return k == enforcer.KindSocketCreate || k == enforcer.KindPtrace || k == enforcer.KindFDPass
+}
+
+// preauthWireIsTree is preauthIsTree for a kind already in wire form.
+func preauthWireIsTree(kind uint16) bool {
+	return kind == wireSocketCreate || kind == wirePtrace || kind == wireFDPass
+}
+
 // preauthTargets encodes a PreAuth's kind-specific target:
 //
-//   - exec / file-write / file-delete: the target path's inode identity
-//     (dev+ino, the bytes of struct file_id) - resolved NOW, so an approval
-//     names the binary or file as it exists at approval time, and a later
-//     swap at the same path is not covered;
+//   - exec / file-open / file-write / file-delete: the target path's inode
+//     identity (dev+ino, the bytes of struct file_id) - resolved NOW, so an
+//     approval names the binary or file as it exists at approval time, and a
+//     later swap at the same path is not covered. An EXEC approval yields a
+//     second entry, a file-open approval for the same inode: the process that
+//     may run the binary may open and read it (which matters when the inode is
+//     read-sealed). It does not yield a write approval;
 //   - connect: "ip:port" or a bare "ip" (any port), as the v6-space address
-//     the egress maps use - a v4 address also gets its NAT64-form twin.
+//     the egress maps use - a v4 address also gets its NAT64-form twin;
+//   - socket-create / ptrace / fd-pass: no target at all (Target is ignored).
+//     The entry is scoped to a watch tree; the caller puts the tree id where
+//     the other kinds carry a tgid.
 //
 // Expiry is the caller's (the loader turns ExpiresAt into a kernel monotonic
 // deadline); this is pure encoding, unit-tested cross-platform.
 func preauthTargets(p enforcer.PreAuth, stat func(string) (enforcer.FileID, error)) ([]preauthTarget, error) {
 	switch p.Kind {
-	case enforcer.KindExec, enforcer.KindFileWrite, enforcer.KindFileDelete:
+	case enforcer.KindSocketCreate, enforcer.KindPtrace, enforcer.KindFDPass:
+		return []preauthTarget{{kind: wireKind(p.Kind)}}, nil
+	case enforcer.KindExec, enforcer.KindFileOpen, enforcer.KindFileWrite, enforcer.KindFileDelete:
 		id, err := stat(p.Target)
 		if err != nil {
 			return nil, fmt.Errorf("loader: preauth target %q: %w", p.Target, err)
@@ -224,10 +268,16 @@ func preauthTargets(p enforcer.PreAuth, stat func(string) (enforcer.FileID, erro
 			return nil, fmt.Errorf("loader: preauth target %q has no stable identity (missing or unlinked)", p.Target)
 		}
 		var t preauthTarget
-		t.kind = uint16(p.Kind)
+		t.kind = wireKind(p.Kind)
 		binary.LittleEndian.PutUint64(t.tgt[0:8], id.Dev)
 		binary.LittleEndian.PutUint64(t.tgt[8:16], id.Ino)
-		return []preauthTarget{t}, nil
+		out := []preauthTarget{t}
+		if p.Kind == enforcer.KindExec {
+			o := t
+			o.kind = wireFileOpen
+			out = append(out, o)
+		}
+		return out, nil
 	case enforcer.KindConnect:
 		host, port := p.Target, 0
 		if h, ps, err := net.SplitHostPort(p.Target); err == nil {

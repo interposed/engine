@@ -393,6 +393,16 @@ func (c Config) pump(ctx context.Context, ch <-chan *enforcer.Event) {
 }
 
 func (c Config) handle(ctx context.Context, ev *enforcer.Event) {
+	if ev.Learned {
+		// A learn-plane event is a record of what an UNWATCHED workload did.
+		// It must never reach the verdict path below: classifying it would
+		// quarantine it, and a quarantine can open an approval that grants the
+		// inode. Record it and stop - in every posture, so a posture flip that
+		// races the kernel learn switch still cannot turn a record into a hold.
+		ev.Disposition = enforcer.DispLearned
+		_ = c.Sink.Emit(ctx, ev)
+		return
+	}
 	if ev.Kind == enforcer.KindExec {
 		switch {
 		case c.Observe:

@@ -10,7 +10,7 @@
  * hooks. Hooking them is what makes "io_uring does not bypass us" actually true
  * rather than an assumption.
  *
- * For a watched agent:
+ * For a fully watched agent (an egress-only process is not gated here):
  *   - uring_override_creds: deny running ops under a registered personality
  *     (IORING_REGISTER_PERSONALITY), which would run work with different creds.
  *   - uring_cmd: deny the passthrough command path (e.g. NVMe IORING_OP_URING_CMD),
@@ -30,7 +30,7 @@ int BPF_PROG(core_uring_override_creds, const struct cred *new, int ret)
 	if (ret != 0)
 		return lsm_ret(ret);
 	__u32 tgid = bpf_get_current_pid_tgid() >> 32;
-	if (watched_eff(tgid)) {
+	if (watched_full(tgid)) {
 		struct file_id z = {};
 		emit(tgid, EV_BPF, z, observe_on(), "(uring_override_creds)", 22);
 		return observe_on() ? 0 : -EPERM;
@@ -44,7 +44,7 @@ int BPF_PROG(core_uring_sqpoll, int ret)
 	if (ret != 0)
 		return lsm_ret(ret);
 	__u32 tgid = bpf_get_current_pid_tgid() >> 32;
-	if (watched_eff(tgid)) {
+	if (watched_full(tgid)) {
 		struct file_id z = {};
 		emit(tgid, EV_BPF, z, observe_on(), "(uring_sqpoll)", 14);
 		return observe_on() ? 0 : -EPERM;
@@ -58,7 +58,7 @@ int BPF_PROG(core_uring_cmd, struct io_uring_cmd *ioucmd, int ret)
 	if (ret != 0)
 		return lsm_ret(ret);
 	__u32 tgid = bpf_get_current_pid_tgid() >> 32;
-	if (watched_eff(tgid)) {
+	if (watched_full(tgid)) {
 		struct file_id z = {};
 		emit(tgid, EV_BPF, z, observe_on(), "(uring_cmd passthrough)", 23);
 		return observe_on() ? 0 : -EPERM;

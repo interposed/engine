@@ -13,8 +13,10 @@
 package compile
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"sync/atomic"
 	"syscall"
 
 	"github.com/interposed/engine/enforcer"
@@ -65,6 +67,9 @@ type Resolver func(path string) (enforcer.FileID, error)
 // does not exist, or has nlink 0) returns a zero FileID and no error, so the
 // caller can decide (exec of such a path is denied per A1).
 func StatResolver(path string) (enforcer.FileID, error) {
+	if !btrfsResolvable(path) {
+		return enforcer.FileID{}, fmt.Errorf("%w: %s", ErrBtrfsIdentity, path)
+	}
 	var st syscall.Stat_t
 	if err := syscall.Stat(path, &st); err != nil {
 		if os.IsNotExist(err) {
@@ -80,6 +85,19 @@ func StatResolver(path string) (enforcer.FileID, error) {
 	// inode allow/deny keys never match. See kernelDev.
 	return enforcer.FileID{Dev: kernelDev(uint64(st.Dev)), Ino: uint64(st.Ino)}, nil
 }
+
+// ErrBtrfsIdentity is returned for a file on btrfs when the engine cannot key
+// btrfs files the way stat(2) identifies them: btrfs's types could not be
+// relocated when the engine loaded (its module was not loaded). Each btrfs
+// subvolume has its own inode-number space, so keying such a file on the
+// filesystem's device would match the wrong file or none.
+var ErrBtrfsIdentity = errors.New("compile: btrfs identity unavailable (load the btrfs module before the engine)")
+
+var btrfsOK atomic.Bool
+
+// SetBtrfsIdentity tells the resolver whether the loaded engine computes
+// per-subvolume identity for btrfs files. The loader calls it at load.
+func SetBtrfsIdentity(on bool) { btrfsOK.Store(on) }
 
 // Compile resolves a policy into map entries using resolve (StatResolver when
 // nil). Exec rules with a path are resolved to an inode allow entry; exec rules
