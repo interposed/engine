@@ -4,7 +4,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 )
 
 // A workload's identity is its cgroup. On a systemd host every service runs in
@@ -57,11 +56,11 @@ func ScanUnits(root string) (units []Unit, v2 bool) {
 			if !e.IsDir() {
 				continue
 			}
-			var st syscall.Stat_t
-			if err := syscall.Stat(filepath.Join(root, s.Name(), e.Name()), &st); err != nil {
+			ino, ok := dirInode(filepath.Join(root, s.Name(), e.Name()))
+			if !ok {
 				continue
 			}
-			units = append(units, Unit{ID: uint64(st.Ino), Slice: s.Name(), Name: e.Name()})
+			units = append(units, Unit{ID: ino, Slice: s.Name(), Name: e.Name()})
 		}
 	}
 	return units, true
