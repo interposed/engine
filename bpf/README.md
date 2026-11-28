@@ -1,13 +1,10 @@
 # bpf/ — the kernel enforcer (hardened reference)
 
-> **Status: compiles + passes the kernel verifier on Linux 6.12** (Debian
-> trixie, clang 19, every program loaded with `bpftool prog loadall`). These
-> files are the modular structure for the enforcer, extracted from the daemon's
-> single `lsm.c` and **hardened** against the red-team findings in
-> `../docs/HARDENING.md`. What remains before it is load-bearing: **behavioral
-> attach-tests** (the regressions in `../docs/TESTPLAN.md` that prove each
-> fix denies the exploit on a live kernel) and the multi-kernel matrix. Treat it
-> as verifier-valid, reviewed source, not yet a fully behavior-tested binary.
+> **Status.** Every program here compiles, passes the kernel verifier, and is
+> attached and exercised by the behavioural suite on Linux 6.12, 7.0 and 7.1
+> (see `../docs/TESTMATRIX.md`). The 6.1 and 6.6 LTS kernels are not in the
+> matrix yet. The closed defects these files fix are listed in
+> `../docs/HARDENING.md`.
 
 ## Why it is split
 

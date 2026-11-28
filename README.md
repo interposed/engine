@@ -9,14 +9,14 @@ is, whether a human approves, where audit goes, where policy comes from - plugs
 in behind those interfaces. That is what lets you run the enforcer alone as an
 open core, or wire those same seams to the full interposed platform.
 
-> **Status: pre-release, not yet public-ready.** The enforcer is being extracted
-> and hardened from a production daemon. The BPF programs in [`bpf/`](bpf/) are
-> built, loaded, and **behaviorally proven on live kernels** - a 76-case
-> behavioral suite passes on Linux 6.12, 7.0, and 7.1 ([`docs/TESTMATRIX.md`](docs/TESTMATRIX.md))
-> - and `interposed run` enforces a policy on a real kernel end to end. Before the
-> first tagged release: widen the kernel matrix (6.1 / 6.6 LTS) and close the open
-> items tracked in [`docs/HARDENING.md`](docs/HARDENING.md) and
-> [`docs/TESTPLAN.md`](docs/TESTPLAN.md). Do not deploy this yet.
+> **Status: early.** The BPF programs in [`bpf/`](bpf/) are built, loaded and
+> **behaviourally proven on live kernels**: a 76-case suite passes on Linux
+> 6.12, 7.0 and 7.1 ([`docs/TESTMATRIX.md`](docs/TESTMATRIX.md)), and
+> `interposed run` enforces a policy on a real kernel end to end. Not there yet:
+> the 6.1 and 6.6 LTS kernels in the matrix, and tagged, signed releases. Read
+> [`docs/SECURITY.md`](docs/SECURITY.md) and
+> [`docs/HARDENING.md`](docs/HARDENING.md) for what it does and does not defend
+> before you rely on it.
 
 ## The four seams
 

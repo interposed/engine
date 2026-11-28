@@ -1090,8 +1090,8 @@ func TestManyPublicSourcesInOneRecordCountEvenThoughOnlyASampleIsCarried(t *test
 }
 
 // ---- noise: temp files, name shapes, evidence bands, unnamed destinations ----
-// (owner decision 2026-11-28: collapse + fold, no hard minimum; found live on
-// interposed: every /tmp file became its own allow rule, all ticked.)
+// (collapse and fold, with no hard minimum: without it every temp file becomes
+// its own allow rule.)
 
 func TestFilesDirectlyInTmpFoldIntoOneHeldEntryNotOneRuleEach(t *testing.T) {
 	tb := NewTable(0)

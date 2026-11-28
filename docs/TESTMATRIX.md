@@ -26,8 +26,8 @@ write-at-write-time, and preauth-inode-invalidation regressions), all of which
 produced identical results on all three kernels. Fedora runs SELinux as its
 primary LSM with `bpf` also enabled, and the enforcer's programs load and attach
 there cleanly — the earlier Fedora "verifier rejects the LSM prog" note is
-resolved on 7.1. Both boxes were **running the production
-interpose daemon at the same time**; the loader attached its programs alongside
+resolved on 7.1. Both machines were **running another BPF-LSM
+daemon at the same time**; the loader attached its programs alongside
 and detached cleanly, with the daemon's pid and its own LSM program count
 unchanged before and after and no program of ours left attached (nothing is
 pinned). Zero disruption.
