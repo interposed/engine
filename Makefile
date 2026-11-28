@@ -1,4 +1,4 @@
-# interposed/core - build and test.
+# interposed/engine - build and test.
 # The Go logic layer runs anywhere. The BPF build and the kernel integration
 # layer need Linux with clang/libbpf and a BPF-LSM kernel.
 

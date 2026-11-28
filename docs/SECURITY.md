@@ -30,9 +30,8 @@ unknown is held; allow and deny are applied without a prompt.
   individual root cannot weaken - is a platform concern, wired behind the
   `PolicySource` seam.
 - **A hostile root.** Root on the host can unload kernel programs and edit maps.
-  The core *raises the cost* (root-proof mode gates detach and daemon-kill, maps
-  are pinned, `stop_protect` can default on) but does not claim to stop a
-  determined root. This is the same honest limit every BPF-LSM tool has.
+  The core *raises the cost* and protects itself from the processes it watches,
+  but does not claim to stop a determined root. This is the same honest limit every BPF-LSM tool has.
 - **A kernel without BPF-LSM.** Without `lsm=...,bpf` at boot, only the network
   (cgroup) path can enforce; exec/file/self-protection are refused, and the
   posture probe says so rather than failing open.
@@ -71,6 +70,10 @@ rather than a given.
 
 ## Reporting
 
-Before first public release this section will carry a security contact and a
-coordinated-disclosure policy. Until then, see `docs/HARDENING.md` for the known
-open items; they are tracked in the open, not hidden.
+Please report a suspected vulnerability privately, through GitHub's "Report a
+vulnerability" button under this repository's Security tab, and not in a public
+issue. Say what you observed, on which kernel and version, and how to reproduce
+it. You will get an acknowledgement, and a fix or a stated position before any
+public discussion.
+
+The known limits are in [HARDENING.md](HARDENING.md).

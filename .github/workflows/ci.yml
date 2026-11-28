@@ -1,5 +1,5 @@
-# CI for interposed/core. Local scaffold (not pushed). The kernel-matrix and
-# signed-release jobs are placeholders to fill when the repo goes public (A4).
+# CI for interposed/engine. The logic job runs on every push. The kernel-matrix
+# and signed-release jobs are not wired yet and are disabled below.
 name: ci
 
 on:

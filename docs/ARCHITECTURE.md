@@ -22,10 +22,9 @@ talks about each implement one seam:
 - **person server / broker** — implements `IdentityResolver`. Reference: aauth-go.
 - **human gate** — implements `ApprovalGate`. Reference: the hardware gate.
 
-The private platform implements richer versions of the *same* seams (a signed
-roster `PolicySource`, a SIEM `AuditSink`, an org `IdentityResolver`, a fleet
-`ApprovalGate`) and stacks org/grants/vault/console/tiers on top. The core does
-not know any of that exists.
+A platform built on the engine implements richer versions of the *same* seams,
+for example a signed roster as the `PolicySource` or a SIEM stream as the
+`AuditSink`. The engine does not know any of that exists.
 
 ## How one action is decided
 
