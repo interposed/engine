@@ -13,7 +13,7 @@ open core, or wire those same seams to the full interposed platform.
 > **behaviourally proven on live kernels**: a 76-case suite passes on Linux
 > 6.12, 7.0 and 7.1 ([`docs/TESTMATRIX.md`](docs/TESTMATRIX.md)), and
 > `interposed run` enforces a policy on a real kernel end to end. Not there yet:
-> the 6.1 and 6.6 LTS kernels in the matrix, and tagged, signed releases. Read
+> the 6.1 and 6.6 LTS kernels in the matrix, and signed release artifacts. Read
 > [`docs/SECURITY.md`](docs/SECURITY.md) and
 > [`docs/HARDENING.md`](docs/HARDENING.md) for what it does and does not defend
 > before you rely on it.
