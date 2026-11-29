@@ -172,6 +172,18 @@ need a Linux box with BPF-LSM enabled (`lsm=...,bpf`, kernel 6.1+); see
 shares the common maps across them, attaches every LSM hook and BTF tracepoint,
 and exposes the result as an `enforcer.Enforcer`.
 
+**Which clang.** The kernel programs are tested with clang 18, 19 and 21: each
+build loads and passes the kernel regression layer on Linux 6.12 and 7.0, and
+CI loads each one on every push (`make verify` does the same locally). The
+interposed daemon's releases are built with clang 19. The verifier judges the
+code the compiler emits, not the C, so a version outside that set can compile
+cleanly and still be refused at load. If a load fails with a verifier error,
+rebuild with one of those three before looking further:
+
+```
+make bpf CLANG=clang-19
+```
+
 ## License
 
 The BPF objects (`bpf/`) are **GPL-2.0** - required, because BPF-LSM and the

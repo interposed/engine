@@ -1106,6 +1106,25 @@ static __attribute__((unused)) int ev_rep_cmp(__u64 idx, void *ctxp)
 	return 1;
 }
 
+/* ev_str_size: the size to hand a string read for a path of plen bytes into a
+ * buffer of cap bytes: plen + 1, capped at cap.
+ *
+ * Written unsigned, with the value hidden from the optimiser before the cap is
+ * applied, on purpose. As a signed "plen + 1 < cap ? plen + 1 : cap" the
+ * verifier's view of the result depended on the compiler: clang 19 emitted a
+ * compare the verifier could bound, clang 18 and 21 sign-extended the result
+ * afterwards and the verifier refused the read ("R2 min value is negative").
+ * Unsigned, the result is zero-extended and its upper bound is the cap whatever
+ * the compiler does. */
+static __always_inline __u32 ev_str_size(int plen, __u32 cap)
+{
+	__u32 n = (__u32)plen + 1;
+	barrier_var(n);
+	if (n > cap)
+		n = cap;
+	return n;
+}
+
 /* ev_rep_enter: this task's suppression state with cur filled in, or NULL when
  * suppression is off or unavailable (then the caller emits as before). On a
  * non-NULL return busy is set and the caller MUST clear it on every path. */
@@ -1145,8 +1164,7 @@ static __always_inline struct ev_rep *ev_rep_enter(__u32 pid, __u32 kind, struct
 	__builtin_memset(st->cur.path, 0, sizeof(st->cur.path));
 	if (path && plen > 0) {
 		/* plen + 1: see the matching read in emit_all. */
-		int n = plen + 1 < EV_REP_PATH ? plen + 1 : EV_REP_PATH;
-		bpf_probe_read_kernel_str(st->cur.path, n, path);
+		bpf_probe_read_kernel_str(st->cur.path, ev_str_size(plen, EV_REP_PATH), path);
 	}
 	return st;
 }
@@ -1257,8 +1275,7 @@ static __always_inline void emit_all(__u32 pid, __u32 kind, struct file_id id,
 		 * or it loses its last character ("(mknod" for "(mknod)"). A resolved
 		 * path is passed with its terminator already counted; reading one
 		 * byte further is harmless because the read stops at that NUL. */
-		int n = plen + 1 < (int)sizeof(e->path) ? plen + 1 : (int)sizeof(e->path);
-		bpf_probe_read_kernel_str(e->path, n, path);
+		bpf_probe_read_kernel_str(e->path, ev_str_size(plen, sizeof(e->path)), path);
 	}
 	bpf_ringbuf_submit(e, 0);
 }
