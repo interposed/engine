@@ -11,7 +11,7 @@ OBJ_DIR  := loader/objs
 BPF_OBJ  := $(patsubst bpf/%.bpf.c,$(OBJ_DIR)/%.bpf.o,$(BPF_SRC))
 BPF_CFLAGS ?= -O2 -g -Wall -Werror -target bpf -D__TARGET_ARCH_$(ARCH) -Ibpf
 
-.PHONY: all build test vet fmt bpf vmlinux test-integration clean
+.PHONY: all build test vet fmt bpf vmlinux verify test-integration clean
 
 all: build test
 
@@ -39,6 +39,13 @@ $(OBJ_DIR)/%.bpf.o: bpf/%.bpf.c bpf/common.bpf.h bpf/vmlinux.h | $(OBJ_DIR)
 
 $(OBJ_DIR):
 	mkdir -p $(OBJ_DIR)
+
+# Does the kernel accept the objects just built? Loads every program and
+# unloads it; attaches nothing. Needs root, not BPF-LSM. Run it per compiler:
+#   make verify CLANG=clang-18
+verify: bpf
+	$(GO) test -c -tags verifier -o ./verify.test ./loader
+	sudo ./verify.test -test.run TestKernelAcceptsEveryProgram -test.v
 
 # Kernel regression layer (Linux + BPF-LSM + loaded enforcer; see docs/TESTPLAN.md).
 # Builds the objects first so the loader can embed and attach them. Needs root.

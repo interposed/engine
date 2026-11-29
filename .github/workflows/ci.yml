@@ -1,5 +1,6 @@
-# CI for interposed/engine. The logic job runs on every push. The kernel-matrix
-# and signed-release jobs are not wired yet and are disabled below.
+# CI for interposed/engine. The logic job runs on every push. The verifier job
+# compiles the kernel programs with each supported clang and loads them. The
+# kernel-matrix and signed-release jobs are not wired yet and are disabled below.
 name: ci
 
 on:
@@ -31,6 +32,54 @@ jobs:
       # a green logic test (mirror the peer's readme_claims check). See
       # docs/HARDENING.md "Claim -> evidence".
       - run: echo "claim-to-evidence gate not yet wired - see HARDENING.md"
+
+  verifier:
+    name: kernel accepts the programs (clang ${{ matrix.clang }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        clang: [18, 19, 21]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+      - name: Install clang ${{ matrix.clang }}, libbpf headers and bpftool
+        run: |
+          sudo apt-get update
+          if ! sudo apt-get install -y clang-${{ matrix.clang }} llvm-${{ matrix.clang }} libbpf-dev; then
+            curl -fsSL https://apt.llvm.org/llvm.sh -o /tmp/llvm.sh
+            sudo bash /tmp/llvm.sh ${{ matrix.clang }}
+            sudo apt-get install -y libbpf-dev
+          fi
+          clang-${{ matrix.clang }} --version | head -1
+          clang-${{ matrix.clang }} --version | head -1 | grep -q "version ${{ matrix.clang }}\." || { echo "::error::wrong clang"; exit 1; }
+          if ! command -v bpftool >/dev/null 2>&1; then
+            BPFTOOL_VERSION=v7.5.0
+            curl -fsSL "https://github.com/libbpf/bpftool/releases/download/${BPFTOOL_VERSION}/bpftool-${BPFTOOL_VERSION}-amd64.tar.gz" \
+              | sudo tar -xzC /usr/local/bin
+            sudo chmod +x /usr/local/bin/bpftool
+          fi
+          bpftool version | head -1
+          uname -r
+      # The Makefile compiles with -Werror against the kernel it is developed
+      # on. A runner's kernel header adds warnings that are not defects in these
+      # sources, and a newer bpftool writes kernel-function prototypes that
+      # differ in constness from the ones the sources declare, so the flags are
+      # set here. The daemon's release build uses the same ones.
+      - name: Compile the kernel programs
+        run: |
+          FLAGS="-O2 -g -Wall -Wno-missing-declarations -Wno-incompatible-pointer-types-discards-qualifiers -DBPF_NO_KFUNC_PROTOTYPES -target bpf -D__TARGET_ARCH_x86 -Ibpf"
+          make bpf CLANG=clang-${{ matrix.clang }} BPF_CFLAGS="$FLAGS"
+          ls -la loader/objs
+      # Loading is where the kernel verifier accepts or refuses a program. The
+      # verifier judges the compiler's output, so the same source can pass with
+      # one clang and fail with another. Nothing is attached.
+      - name: Load every program into the kernel
+        run: |
+          GOWORK=off go test -c -tags verifier -o /tmp/verify.test ./loader
+          sudo /tmp/verify.test -test.run 'TestKernelAcceptsEveryProgram' -test.v
 
   kernel-matrix:
     name: BPF compile + verifier + regressions (Linux VM matrix)

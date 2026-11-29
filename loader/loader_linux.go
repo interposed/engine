@@ -231,6 +231,33 @@ func New() (*Loader, error) {
 	if err := checkBPFLSM(lsmListPath); err != nil {
 		return nil, err
 	}
+	l, err := loadObjects()
+	if err != nil {
+		return nil, err
+	}
+	return l.attach()
+}
+
+// Verify loads every embedded object into the kernel and unloads it again. It
+// attaches nothing and changes nothing on the machine, so it does not need
+// BPF-LSM in the active LSM list, only root. Loading is the step where the
+// kernel verifier accepts or refuses each program, so this answers one
+// question: does the kernel accept the objects this binary was built with.
+//
+// The verifier judges what the compiler emitted, not the C source, so the
+// answer can differ between compiler versions for the same source. CI runs this
+// once per supported clang.
+func Verify() error {
+	l, err := loadObjects()
+	if err != nil {
+		return err
+	}
+	return l.Close()
+}
+
+// loadObjects parses the embedded objects, creates the shared maps and loads
+// every collection. Nothing is attached.
+func loadObjects() (*Loader, error) {
 	if err := rlimit.RemoveMemlock(); err != nil {
 		return nil, fmt.Errorf("loader: remove memlock: %w", err)
 	}
@@ -305,7 +332,12 @@ func New() (*Loader, error) {
 			}
 		}
 	}
+	return l, nil
+}
 
+// attach configures a loaded Loader and attaches every hook. On failure the
+// Loader is closed.
+func (l *Loader) attach() (*Loader, error) {
 	// 2b. Turn on repeat suppression with the default window before any hook
 	// is attached, so it holds from the first event.
 	if err := l.SetEventRepeatWindow(DefaultEventRepeatWindow); err != nil {
